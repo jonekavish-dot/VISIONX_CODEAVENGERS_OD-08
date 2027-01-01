@@ -31,6 +31,9 @@ PROCESS_EVERY_N_FRAMES = int(os.getenv("PROCESS_EVERY_N_FRAMES", "3"))
 # Temporal Deduplication Cooldown (Seconds to suppress duplicate identity alert spam)
 IDENTITY_EVENT_COOLDOWN_SECONDS = int(os.getenv("IDENTITY_EVENT_COOLDOWN_SECONDS", "5"))
 
+# Compute device override (set FORCE_CPU=true on Hugging Face ZeroGPU hosts for FastAPI endpoints)
+FORCE_CPU = os.getenv("FORCE_CPU", "false").lower() in ("1", "true", "yes") or os.getenv("SPACES_ZERO_GPU", "false").lower() in ("1", "true", "yes")
+
 # Vehicle Detection Confidence Threshold
 VEHICLE_CONF_THRESHOLD = float(os.getenv("VEHICLE_CONF_THRESHOLD", "0.40"))
 PLATE_CONF_THRESHOLD = float(os.getenv("PLATE_CONF_THRESHOLD", "0.30"))

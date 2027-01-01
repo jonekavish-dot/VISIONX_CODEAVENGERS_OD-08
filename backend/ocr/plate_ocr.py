@@ -18,7 +18,7 @@ import numpy as np
 import cv2
 import easyocr
 import torch
-from backend.config import OCR_CONF_THRESHOLD
+from backend.config import OCR_CONF_THRESHOLD, FORCE_CPU
 
 logger = logging.getLogger("vtrace.plate_ocr")
 
@@ -56,7 +56,7 @@ class PlateOCR:
     def __init__(self, languages: list = None, conf_thresh: float = OCR_CONF_THRESHOLD):
         self.conf_thresh = conf_thresh
         self.languages = languages or ["en"]
-        self.use_gpu = torch.cuda.is_available()
+        self.use_gpu = torch.cuda.is_available() and not FORCE_CPU
         logger.info(f"Initializing EasyOCR reader (gpu={self.use_gpu}, languages={self.languages})")
         self.reader = easyocr.Reader(self.languages, gpu=self.use_gpu)
 

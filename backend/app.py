@@ -53,6 +53,7 @@ from backend.config import (
     EVIDENCE_DIR,
     DEMO_DIR,
     SCENARIOS_DIR,
+    FORCE_CPU,
 )
 from backend.schemas.detection import (
     DetectionEvent,
@@ -123,7 +124,7 @@ logger = logging.getLogger("vtrace.api")
 DEPLOYED_LINKS = {
     "repository": "https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08",
     "frontend_vercel": os.getenv("PUBLIC_FRONTEND_URL", "https://visionx-codeavengers-od-08.vercel.app"),
-    "backend_render": os.getenv("PUBLIC_BACKEND_URL", "https://number-plate-detector.onrender.com"),
+    "backend_render": os.getenv("PUBLIC_BACKEND_URL", "https://kj9080-ivacs-vtrace-backend.hf.space"),
 }
 
 
@@ -353,7 +354,7 @@ class YouTubeStreamStartRequest(BaseModel):
 @app.get("/health", response_model=HealthResponse)
 @app.get("/api/health", response_model=HealthResponse)
 def health_check():
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda" if (torch.cuda.is_available() and not FORCE_CPU) else "cpu"
     return HealthResponse(
         status="healthy",
         service="IVACS V-TRACE Engine",
@@ -636,7 +637,7 @@ def get_dashboard_all_endpoint(
     severity: Optional[str] = None,
     alert_type: Optional[str] = None,
 ):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda" if (torch.cuda.is_available() and not FORCE_CPU) else "cpu"
     health_data = {
         "status": "healthy",
         "service": "IVACS V-TRACE Engine",

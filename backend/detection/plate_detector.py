@@ -13,7 +13,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
 import cv2
 import torch
-from backend.config import BASE_DIR, PLATE_CONF_THRESHOLD
+from backend.config import BASE_DIR, PLATE_CONF_THRESHOLD, FORCE_CPU
 
 logger = logging.getLogger("vtrace.plate_detector")
 
@@ -30,7 +30,7 @@ class PlateDetector:
         self.conf_thresh = conf_thresh
         self.model = None
         self.model_source = "MULTI_CUE_OPENCV"
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = "cuda" if (torch.cuda.is_available() and not FORCE_CPU) else "cpu"
 
         candidate_paths = []
         if model_path:

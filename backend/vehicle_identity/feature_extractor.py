@@ -10,6 +10,7 @@ import numpy as np
 import cv2
 import torch
 import torchvision.models as models
+from backend.config import FORCE_CPU
 
 logger = logging.getLogger("vtrace.feature_extractor")
 
@@ -17,7 +18,7 @@ class VehicleFeatureExtractor:
     """Extracts visual appearance embeddings from vehicle image crops."""
 
     def __init__(self, device: Optional[str] = None):
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device or ("cuda" if (torch.cuda.is_available() and not FORCE_CPU) else "cpu")
         logger.info(f"Loading ResNet18 feature extractor on device: {self.device}")
         
         # Load pretrained ResNet18

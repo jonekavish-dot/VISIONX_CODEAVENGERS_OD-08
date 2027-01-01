@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from datetime import datetime
 from ultralytics import YOLO
-from backend.config import VEHICLE_CONF_THRESHOLD, TARGET_VEHICLE_CLASSES
+from backend.config import VEHICLE_CONF_THRESHOLD, TARGET_VEHICLE_CLASSES, FORCE_CPU
 
 logger = logging.getLogger("vtrace.vehicle_detector")
 
@@ -27,7 +27,7 @@ class VehicleDetector:
 
     def __init__(self, model_name: str = "yolov8n.pt", conf_thresh: float = VEHICLE_CONF_THRESHOLD):
         self.conf_thresh = conf_thresh
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = "cuda" if (torch.cuda.is_available() and not FORCE_CPU) else "cpu"
         logger.info(f"Initializing VehicleDetector with {model_name} on device: {self.device}")
         try:
             self.model = YOLO(model_name)

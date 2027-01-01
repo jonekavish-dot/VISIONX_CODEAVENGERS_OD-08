@@ -11,6 +11,8 @@ import socket
 
 # Disable Gradio 6 Node SSR server so it does not grab port 7860 before Uvicorn binds it
 os.environ["GRADIO_SSR_MODE"] = "false"
+# Run FastAPI CV/OCR/Re-ID endpoints safely on CPU on ZeroGPU hosts (outside @spaces.GPU)
+os.environ.setdefault("FORCE_CPU", "true")
 
 import uvicorn
 

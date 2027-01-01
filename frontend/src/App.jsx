@@ -8,7 +8,7 @@ function getApiBaseUrl() {
     }
     // Auto-connect Vercel frontend to live Render FastAPI backend
     if (window.location.hostname.includes('vercel.app') || (!window.location.hostname.includes('onrender.com') && !window.location.hostname.includes('localhost') && !window.location.hostname.includes('127.0.0.1'))) {
-      return 'https://number-plate-detector.onrender.com';
+      return 'https://kj9080-ivacs-vtrace-backend.hf.space';
     }
   }
   return (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
@@ -83,7 +83,7 @@ export default function App() {
   const [deployments, setDeployments] = useState({
     repository: 'https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08',
     frontend_vercel: 'https://visionx-codeavengers-od-08.vercel.app',
-    backend_render: 'https://number-plate-detector.onrender.com'
+    backend_render: 'https://kj9080-ivacs-vtrace-backend.hf.space'
   });
 
   // Live Image Plate Scanner State
@@ -96,7 +96,7 @@ export default function App() {
   // Backend Connection Settings
   const [currentBackendUrl, setCurrentBackendUrl] = useState(() => getApiBaseUrl());
   const [showBackendConfigModal, setShowBackendConfigModal] = useState(false);
-  const [customUrlInput, setCustomUrlInput] = useState(() => getApiBaseUrl() || 'https://number-plate-detector.onrender.com');
+  const [customUrlInput, setCustomUrlInput] = useState(() => getApiBaseUrl() || 'https://kj9080-ivacs-vtrace-backend.hf.space');
   const [testResult, setTestResult] = useState(null);
   const [isTestingUrl, setIsTestingUrl] = useState(false);
 
@@ -617,7 +617,7 @@ export default function App() {
             </div>
             <div className="flex items-center space-x-2 shrink-0">
               <button
-                onClick={() => saveBackendUrl('https://number-plate-detector.onrender.com')}
+                onClick={() => saveBackendUrl('https://kj9080-ivacs-vtrace-backend.hf.space')}
                 className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-mono text-xs font-semibold transition"
               >
                 Render Backend
@@ -1659,7 +1659,7 @@ export default function App() {
                   type="text"
                   value={customUrlInput}
                   onChange={(e) => setCustomUrlInput(e.target.value)}
-                  placeholder="https://number-plate-detector.onrender.com or http://localhost:8000"
+                  placeholder="https://kj9080-ivacs-vtrace-backend.hf.space or http://localhost:8000"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono text-xs focus:outline-none focus:border-blue-500"
                 />
               </div>
@@ -1670,12 +1670,12 @@ export default function App() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     onClick={() => {
-                      setCustomUrlInput('https://number-plate-detector.onrender.com');
-                      testBackendConnection('https://number-plate-detector.onrender.com');
+                      setCustomUrlInput('https://kj9080-ivacs-vtrace-backend.hf.space');
+                      testBackendConnection('https://kj9080-ivacs-vtrace-backend.hf.space');
                     }}
                     className="px-2.5 py-1 rounded bg-blue-900/40 hover:bg-blue-800/60 border border-blue-700 text-blue-200 text-[11px]"
                   >
-                    Render Server (https://number-plate-detector.onrender.com)
+                    HF ZeroGPU Backend (https://kj9080-ivacs-vtrace-backend.hf.space)
                   </button>
                   <button
                     onClick={() => {

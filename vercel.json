@@ -5,15 +5,15 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://number-plate-detector.onrender.com/api/$1"
+      "destination": "https://kj9080-ivacs-vtrace-backend.hf.space/api/$1"
     },
     {
       "source": "/evidence/(.*)",
-      "destination": "https://number-plate-detector.onrender.com/evidence/$1"
+      "destination": "https://kj9080-ivacs-vtrace-backend.hf.space/evidence/$1"
     },
     {
       "source": "/scenarios/(.*)",
-      "destination": "https://number-plate-detector.onrender.com/scenarios/$1"
+      "destination": "https://kj9080-ivacs-vtrace-backend.hf.space/scenarios/$1"
     },
     {
       "source": "/(.*)",
