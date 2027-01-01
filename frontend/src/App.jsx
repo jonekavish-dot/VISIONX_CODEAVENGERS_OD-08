@@ -183,12 +183,12 @@ export default function App() {
   const [youtubeFrameTs, setYoutubeFrameTs] = useState(Date.now());
   const [isYoutubeLoading, setIsYoutubeLoading] = useState(false);
 
-  // Auto-refresh YouTube stream frame image URL when stream is active
+  // Auto-refresh YouTube stream frame image URL ONLY when actually connected (avoids 429 flood on Render free tier)
   useEffect(() => {
-    if (youtubeStatus.status === 'CONNECTED' || youtubeStatus.status === 'CONNECTING' || youtubeStatus.status === 'RECONNECTING') {
+    if (youtubeStatus.status === 'CONNECTED' || youtubeStatus.status === 'RECONNECTING') {
       const frameTimer = setInterval(() => {
         setYoutubeFrameTs(Date.now());
-      }, 400);
+      }, 1500);
       return () => clearInterval(frameTimer);
     }
   }, [youtubeStatus.status]);
@@ -259,6 +259,12 @@ export default function App() {
         }
       }
 
+      if (res.status === 429) {
+        // Cloud edge rate limit — back off gracefully without falsely showing backend offline
+        setHealth(old => ({ ...old, status: old.status === 'healthy' ? 'healthy' : 'reconnecting' }));
+        return;
+      }
+
       if (res.ok) {
         const data = await res.json();
         if (data.health) setHealth(data.health);
@@ -291,10 +297,10 @@ export default function App() {
     }
   }, [alertFilter]);
 
-  // Periodic Telemetry Polling (3000ms idle, 2000ms when scenario running)
+  // Periodic Telemetry Polling (5000ms idle, 3000ms when scenario running — avoids Render/Cloudflare 429)
   useEffect(() => {
     fetchDashboardAll();
-    const pollInterval = isRunningScenario ? 2000 : 3000;
+    const pollInterval = isRunningScenario ? 3000 : 5000;
     const interval = setInterval(() => {
       fetchDashboardAll();
     }, pollInterval);

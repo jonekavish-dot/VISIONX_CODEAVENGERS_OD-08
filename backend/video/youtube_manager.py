@@ -45,9 +45,11 @@ class YouTubeStreamManager:
         self._frame_processor = None
         self._alert_service = None
 
-    def start(self, url: str, frame_processor, alert_service=None, process_every_n: int = 8) -> Dict[str, Any]:
+    def start(self, url: str, frame_processor=None, alert_service=None, process_every_n: int = 8, frame_processor_factory=None) -> Dict[str, Any]:
         """
         Start ingesting and processing the specified public YouTube livestream.
+        Accepts either an initialized frame_processor or a lazy frame_processor_factory
+        so HTTP /start returns immediately without blocking on model download.
         """
         with self.lock:
             if self.status in ("CONNECTING", "CONNECTED", "RECONNECTING") and self._worker_thread and self._worker_thread.is_alive():
@@ -64,6 +66,7 @@ class YouTubeStreamManager:
             self.latest_annotated_jpeg = None
             self._stop_event.clear()
             self._frame_processor = frame_processor
+            self._frame_processor_factory = frame_processor_factory
             self._alert_service = alert_service
 
             self._worker_thread = threading.Thread(
@@ -142,6 +145,16 @@ class YouTubeStreamManager:
                 if frame_idx % process_every_n != 0:
                     time.sleep(0.01)
                     continue
+
+                if self._frame_processor is None and getattr(self, "_frame_processor_factory", None) is not None:
+                    try:
+                        self._frame_processor = self._frame_processor_factory()
+                    except Exception as load_err:
+                        logger.error(f"Failed to lazy-load FrameProcessor for YouTube stream: {load_err}")
+                        with self.lock:
+                            self.status = "OFFLINE"
+                            self.last_error = f"AI model load failed: {load_err}"
+                        break
 
                 if self._frame_processor is None:
                     continue

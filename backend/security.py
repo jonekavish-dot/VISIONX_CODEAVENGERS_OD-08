@@ -286,7 +286,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         "/api/live/youtube/start",
         "/api/detect/image",
     )
-    EXEMPT_PATHS = {"/health", "/api/health"}
+    EXEMPT_PATHS = {"/health", "/api/health", "/api/live/youtube/frame", "/api/live/youtube/frame/"}
 
     def __init__(self, app, max_requests: int = RATE_LIMIT_REQUESTS, window_seconds: int = RATE_LIMIT_WINDOW_SECONDS):
         super().__init__(app)

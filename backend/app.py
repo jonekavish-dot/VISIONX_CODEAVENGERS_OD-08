@@ -880,7 +880,8 @@ def start_youtube_stream(req: YouTubeStreamStartRequest):
     safe_url = validate_youtube_url(req.url)
     res = youtube_stream_manager.start(
         url=safe_url,
-        frame_processor=get_frame_processor(),
+        frame_processor=frame_processor,
+        frame_processor_factory=get_frame_processor,
         alert_service=alert_service,
     )
     return res
