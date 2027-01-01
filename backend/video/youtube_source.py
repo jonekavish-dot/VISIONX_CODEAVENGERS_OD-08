@@ -50,10 +50,10 @@ class YouTubeSource(VideoSource):
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
+            "no_color": True,
             "noplaylist": True,
             "extract_flat": False,
             "nocheckcertificate": no_check_cert,
-            "format": "best[ext=mp4][vcodec!=none]/best[vcodec!=none]/best",
         }
 
         try:
@@ -67,16 +67,27 @@ class YouTubeSource(VideoSource):
                 self.is_live = bool(info.get("is_live", False))
                 self.stream_url = info.get("url")
 
-                # Fallback to direct video-capable formats if top-level url is missing
+                # Fallback to direct video-capable formats (prefer 480p-1080p mp4/m3u8 for smooth CV decoding)
                 if not self.stream_url and "formats" in info:
-                    formats = info.get("formats", [])
-                    for fmt in reversed(formats):
-                        f_url = fmt.get("url")
-                        vcodec = fmt.get("vcodec")
-                        ext = (fmt.get("ext") or "").lower()
-                        if f_url and vcodec not in (None, "none") and ext != "mhtml":
-                            self.stream_url = f_url
-                            break
+                    video_formats = [
+                        fmt for fmt in info.get("formats", [])
+                        if fmt.get("url")
+                        and fmt.get("vcodec") not in (None, "none")
+                        and (fmt.get("ext") or "").lower() != "mhtml"
+                    ]
+                    if video_formats:
+                        def _fmt_rank(f):
+                            h = f.get("height") or 0
+                            ext = (f.get("ext") or "").lower()
+                            proto = (f.get("protocol") or "").lower()
+                            # Prefer <= 1080p mp4 / direct https / hls (avoid giant 4K downloads)
+                            in_sweet_spot = 1 if (360 <= h <= 1080) else 0
+                            is_mp4_or_hls = 1 if (ext == "mp4" or "m3u8" in proto) else 0
+                            has_audio = 1 if f.get("acodec") not in (None, "none") else 0
+                            return (in_sweet_spot, is_mp4_or_hls, has_audio, min(h, 1080))
+
+                        best_fmt = max(video_formats, key=_fmt_rank)
+                        self.stream_url = best_fmt.get("url")
 
                 self._metadata = {
                     "title": self.title,
