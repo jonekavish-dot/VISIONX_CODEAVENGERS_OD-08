@@ -8,6 +8,10 @@ on port 7860.
 import logging
 import os
 import socket
+
+# Disable Gradio 6 Node SSR server so it does not grab port 7860 before Uvicorn binds it
+os.environ["GRADIO_SSR_MODE"] = "false"
+
 import uvicorn
 
 from backend.app import app as fastapi_app
@@ -63,7 +67,7 @@ def _build_app():
     for route in frontend_mounts:
         fastapi_app.routes.remove(route)
 
-    mounted = gr.mount_gradio_app(fastapi_app, status_demo, path="/gradio")
+    mounted = gr.mount_gradio_app(fastapi_app, status_demo, path="/gradio", ssr_mode=False)
 
     # Re-append catch-all "/" static mount at the very end
     for route in frontend_mounts:
