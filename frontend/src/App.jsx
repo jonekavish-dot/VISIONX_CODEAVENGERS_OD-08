@@ -82,7 +82,7 @@ export default function App() {
   const [parivahanModal, setParivahanModal] = useState(null);
   const [deployments, setDeployments] = useState({
     repository: 'https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08',
-    frontend_vercel: 'https://numplatedetector.vercel.app',
+    frontend_vercel: 'https://visionx-codeavengers-od-08.vercel.app',
     backend_render: 'https://visionx-codeavengers-od-08.onrender.com'
   });
 
