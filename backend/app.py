@@ -123,7 +123,7 @@ logger = logging.getLogger("vtrace.api")
 DEPLOYED_LINKS = {
     "repository": "https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08",
     "frontend_vercel": os.getenv("PUBLIC_FRONTEND_URL", "https://visionx-codeavengers-od-08.vercel.app"),
-    "backend_render": os.getenv("PUBLIC_BACKEND_URL", "https://visionx-codeavengers-od-08.onrender.com"),
+    "backend_render": os.getenv("PUBLIC_BACKEND_URL", "https://number-plate-detector.onrender.com"),
 }
 
 
