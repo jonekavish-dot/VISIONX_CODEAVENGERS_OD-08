@@ -34,24 +34,26 @@ class RouteIntegrityChecker:
         camera_id: str,
         current_zone: str,
         timestamp_str: str,
-        is_demo: bool = True
+        is_demo: bool = True,
+        record_transit: bool = True
     ) -> RouteCheckResult:
         """
         Validates vehicle transition from its previous recorded zone to current_zone.
-        Records the new sighting in transit history.
+        Records the new sighting in transit history when record_transit=True.
         """
         recent = get_recent_transit_for_vehicle(vehicle_id, limit=1)
 
         # First observation for this vehicle is always normal baseline
         if not recent:
-            record_vehicle_transit(
-                vehicle_id=vehicle_id,
-                plate=plate,
-                camera_id=camera_id,
-                zone=current_zone,
-                timestamp=timestamp_str,
-                is_demo=is_demo
-            )
+            if record_transit:
+                record_vehicle_transit(
+                    vehicle_id=vehicle_id,
+                    plate=plate,
+                    camera_id=camera_id,
+                    zone=current_zone,
+                    timestamp=timestamp_str,
+                    is_demo=is_demo
+                )
             return RouteCheckResult(
                 status=RouteStatus.NORMAL,
                 is_anomaly=False,
@@ -87,15 +89,15 @@ class RouteIntegrityChecker:
 
         # Disallowed transition check: e.g. GATE_OUT -> MATERIAL_YARD or GATE_OUT -> ACTIVE_ZONE
         if prev_zone == "GATE_OUT" and current_zone in ["MATERIAL_YARD", "ACTIVE_ZONE"]:
-            # Record transit
-            record_vehicle_transit(
-                vehicle_id=vehicle_id,
-                plate=plate,
-                camera_id=camera_id,
-                zone=current_zone,
-                timestamp=timestamp_str,
-                is_demo=is_demo
-            )
+            if record_transit:
+                record_vehicle_transit(
+                    vehicle_id=vehicle_id,
+                    plate=plate,
+                    camera_id=camera_id,
+                    zone=current_zone,
+                    timestamp=timestamp_str,
+                    is_demo=is_demo
+                )
             return RouteCheckResult(
                 status=RouteStatus.ROUTE_INTEGRITY_ANOMALY,
                 is_anomaly=True,
@@ -113,14 +115,15 @@ class RouteIntegrityChecker:
                 break
 
         # Record this transit sighting
-        record_vehicle_transit(
-            vehicle_id=vehicle_id,
-            plate=plate,
-            camera_id=camera_id,
-            zone=current_zone,
-            timestamp=timestamp_str,
-            is_demo=is_demo
-        )
+        if record_transit:
+            record_vehicle_transit(
+                vehicle_id=vehicle_id,
+                plate=plate,
+                camera_id=camera_id,
+                zone=current_zone,
+                timestamp=timestamp_str,
+                is_demo=is_demo
+            )
 
         if matched_rule:
             if elapsed_seconds is not None and elapsed_seconds < matched_rule.minimum_travel_seconds:

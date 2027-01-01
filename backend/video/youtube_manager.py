@@ -41,6 +41,7 @@ class YouTubeStreamManager:
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._source: Optional[YouTubeSource] = None
+        self._cap_lock = threading.Lock()
         self._frame_processor = None
         self._alert_service = None
 
@@ -105,7 +106,8 @@ class YouTubeStreamManager:
 
         try:
             while not self._stop_event.is_set():
-                success, frame, f_num = source.read_frame()
+                with self._cap_lock:
+                    success, frame, f_num = source.read_frame()
 
                 if not success or frame is None:
                     consecutive_read_failures += 1
@@ -116,7 +118,8 @@ class YouTubeStreamManager:
 
                     if consecutive_read_failures in (4, 8):
                         logger.info("Refreshing YouTube HLS stream URL via yt-dlp...")
-                        source.open()
+                        with self._cap_lock:
+                            source.open()
 
                     if consecutive_read_failures > 15:
                         with self.lock:
@@ -203,11 +206,13 @@ class YouTubeStreamManager:
             logger.info("YouTube stream worker terminated cleanly.")
 
     def _stop_internal(self):
-        """Internal stop without lock recursion."""
+        """Internal stop without lock recursion; synchronizes VideoCapture release."""
         self._stop_event.set()
-        if self._source:
-            self._source.close()
-            self._source = None
+        src = self._source
+        self._source = None
+        if src:
+            with self._cap_lock:
+                src.close()
         self.status = "OFFLINE"
 
     def stop(self) -> Dict[str, Any]:

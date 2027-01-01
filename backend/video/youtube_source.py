@@ -4,6 +4,7 @@ Extracts playable live media stream URLs using yt-dlp without downloading the en
 and feeds frames through the standard VideoSource interface into FrameProcessor.
 """
 
+import os
 import logging
 import cv2
 import numpy as np
@@ -45,12 +46,14 @@ class YouTubeSource(VideoSource):
             self.last_error = YOUTUBE_STREAM_UNAVAILABLE
             return None
 
+        no_check_cert = os.getenv("YTDLP_NO_CHECK_CERT", "false").lower() in ("1", "true", "yes")
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "extract_flat": False,
-            "nocheckcertificate": True,
+            "nocheckcertificate": no_check_cert,
+            "format": "best[ext=mp4][vcodec!=none]/best[vcodec!=none]/best",
         }
 
         try:
@@ -64,13 +67,14 @@ class YouTubeSource(VideoSource):
                 self.is_live = bool(info.get("is_live", False))
                 self.stream_url = info.get("url")
 
-                # Fallback to direct formats if top-level url is missing
+                # Fallback to direct video-capable formats if top-level url is missing
                 if not self.stream_url and "formats" in info:
                     formats = info.get("formats", [])
-                    # Pick best available format with a valid URL
                     for fmt in reversed(formats):
                         f_url = fmt.get("url")
-                        if f_url:
+                        vcodec = fmt.get("vcodec")
+                        ext = (fmt.get("ext") or "").lower()
+                        if f_url and vcodec not in (None, "none") and ext != "mhtml":
                             self.stream_url = f_url
                             break
 
@@ -109,6 +113,13 @@ class YouTubeSource(VideoSource):
             return False
 
         try:
+            # Release any previous capture before reopening to prevent FD/memory leaks
+            if self.cap is not None:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+                self.cap = None
             self.cap = cv2.VideoCapture(stream_url)
             if not self.cap.isOpened():
                 logger.warning(f"OpenCV failed to open live stream: {stream_url}")

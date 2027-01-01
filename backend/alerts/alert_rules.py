@@ -63,6 +63,13 @@ ALERT_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "reason_template": "Vehicle with plate '{plate}' has no valid registration or permit on file.",
         "action_required": "Issue temporary contractor visitor pass before allowing entry.",
         "requires_manual_review": True
+    },
+    AlertType.WATCHLIST_HIT.value: {
+        "title": "WATCHLIST / HOTLIST PLATE DETECTED",
+        "severity": AlertSeverity.CRITICAL.value,
+        "reason_template": "Flagged license plate '{plate}' matched active security watchlist at {camera_id} ({zone}): {details}",
+        "action_required": "Immediate security gate hold and supervisor verification required.",
+        "requires_manual_review": True
     }
 }
 

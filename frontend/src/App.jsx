@@ -74,6 +74,25 @@ export default function App() {
   const [registryModal, setRegistryModal] = useState(null);     // Plate or record
   const [alertFilter, setAlertFilter] = useState({ severity: '', type: '' });
 
+  // Enhanced Security & Feature Modals State
+  const [watchlistCount, setWatchlistCount] = useState(0);
+  const [watchlistModal, setWatchlistModal] = useState(null);
+  const [newWatchlist, setNewWatchlist] = useState({ plate: '', category: 'STOLEN', severity: 'CRITICAL', reason: '' });
+  const [auditModal, setAuditModal] = useState(null);
+  const [parivahanModal, setParivahanModal] = useState(null);
+  const [deployments, setDeployments] = useState({
+    repository: 'https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08',
+    frontend_vercel: 'https://numplatedetector.vercel.app',
+    backend_render: 'https://visionx-codeavengers-od-08.onrender.com'
+  });
+
+  // Live Image Plate Scanner State
+  const [scanFile, setScanFile] = useState(null);
+  const [scanCameraId, setScanCameraId] = useState('CAM-01');
+  const [isScanningImage, setIsScanningImage] = useState(false);
+  const [scanResult, setScanResult] = useState(null);
+  const [scanError, setScanError] = useState(null);
+
   // Backend Connection Settings
   const [currentBackendUrl, setCurrentBackendUrl] = useState(() => getApiBaseUrl());
   const [showBackendConfigModal, setShowBackendConfigModal] = useState(false);
@@ -247,6 +266,8 @@ export default function App() {
         if (data.live) setLiveCameras(data.live);
         if (data.latest_detection !== undefined) setLatestDetection(data.latest_detection);
         if (data.alerts) setAlerts(data.alerts);
+        if (data.deployments) setDeployments(data.deployments);
+        if (typeof data.watchlist_count === 'number') setWatchlistCount(data.watchlist_count);
         if (data.youtube) {
           setYoutubeStatus(data.youtube);
           if (data.youtube.status === 'CONNECTED' || data.youtube.status === 'RECONNECTING') {
@@ -363,6 +384,120 @@ export default function App() {
     }
   };
 
+  // 8. Watchlist / Hotlist Manager Actions
+  const openWatchlistModal = async () => {
+    try {
+      const res = await apiFetch('/api/watchlist');
+      if (res.ok) {
+        const data = await res.json();
+        setWatchlistModal(data.items || []);
+        setWatchlistCount(data.total || 0);
+      }
+    } catch (err) {
+      console.error('Failed to load watchlist:', err);
+    }
+  };
+
+  const handleAddWatchlist = async (e) => {
+    e.preventDefault();
+    if (!newWatchlist.plate.trim() || !newWatchlist.reason.trim()) return;
+    try {
+      const res = await apiFetch('/api/watchlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newWatchlist)
+      });
+      if (res.ok) {
+        setNewWatchlist({ plate: '', category: 'STOLEN', severity: 'CRITICAL', reason: '' });
+        await openWatchlistModal();
+        await fetchDashboardAll();
+      }
+    } catch (err) {
+      console.error('Failed to add watchlist entry:', err);
+    }
+  };
+
+  const handleRemoveWatchlist = async (plate) => {
+    try {
+      const res = await apiFetch(`/api/watchlist/${encodeURIComponent(plate)}`, { method: 'DELETE' });
+      if (res.ok) {
+        await openWatchlistModal();
+        await fetchDashboardAll();
+      }
+    } catch (err) {
+      console.error('Failed to remove watchlist entry:', err);
+    }
+  };
+
+  // 9. Alert Acknowledge / Dismiss
+  const handleAlertAction = async (alertId, action) => {
+    try {
+      const res = await apiFetch(`/api/alerts/${alertId}/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewer_note: `Marked ${action.toUpperCase()} via Command Center` })
+      });
+      if (res.ok) {
+        await fetchDashboardAll();
+      }
+    } catch (err) {
+      console.error(`Failed to ${action} alert:`, err);
+    }
+  };
+
+  // 10. Tamper-Evident Audit Log Modal
+  const openAuditModal = async () => {
+    try {
+      const res = await apiFetch('/api/audit-log?limit=40');
+      if (res.ok) {
+        const data = await res.json();
+        setAuditModal(data);
+      }
+    } catch (err) {
+      console.error('Failed to fetch audit log:', err);
+    }
+  };
+
+  // 11. Parivahan / VAHAN Integration Resources Modal
+  const openParivahanModal = async () => {
+    try {
+      const res = await apiFetch('/api/registry/parivahan/resources');
+      if (res.ok) {
+        const data = await res.json();
+        setParivahanModal(data);
+      }
+    } catch (err) {
+      console.error('Failed to fetch Parivahan resources:', err);
+    }
+  };
+
+  // 12. Live Image Upload Plate Scanner
+  const handleScanImage = async () => {
+    if (!scanFile) return;
+    setIsScanningImage(true);
+    setScanError(null);
+    setScanResult(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', scanFile);
+      const res = await apiFetch(`/api/detect/image?camera_id=${encodeURIComponent(scanCameraId)}`, {
+        method: 'POST',
+        body: formData
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setScanError(data.detail || 'Image scan failed');
+      } else {
+        setScanResult(data);
+        await fetchDashboardAll();
+      }
+    } catch (err) {
+      setScanError(err.message);
+    } finally {
+      setIsScanningImage(false);
+    }
+  };
+
   // Check if there is an active identity mismatch alert
   const latestMismatchAlert = alerts.find(
     (a) => a.type === 'POSSIBLE_IDENTITY_MISMATCH' || a.type === 'POSSIBLE_PLATE_SWAP'
@@ -420,6 +555,33 @@ export default function App() {
             }`}
           >
             <span>⚡ Backend Server</span>
+          </button>
+
+          {/* Watchlist / Hotlist Manager */}
+          <button
+            onClick={openWatchlistModal}
+            className="px-2.5 py-1 rounded bg-rose-950/50 hover:bg-rose-900/60 border border-rose-700/50 text-xs font-mono text-rose-200 transition flex items-center space-x-1"
+          >
+            <span>Watchlist</span>
+            {watchlistCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[10px] font-bold">{watchlistCount}</span>
+            )}
+          </button>
+
+          {/* Tamper-Evident Audit Log */}
+          <button
+            onClick={openAuditModal}
+            className="px-2.5 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-700/50 text-xs font-mono text-emerald-300 transition hidden md:inline-block"
+          >
+            Audit Log
+          </button>
+
+          {/* Parivahan / VAHAN Integration Resources */}
+          <button
+            onClick={openParivahanModal}
+            className="px-2.5 py-1 rounded bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-700/50 text-xs font-mono text-indigo-200 transition hidden sm:inline-block"
+          >
+            Parivahan API
           </button>
 
           {/* Quick Registry Catalog link */}
@@ -595,6 +757,84 @@ export default function App() {
             <div className="mt-3 pt-3 border-t border-slate-800/80 flex items-center space-x-2 text-xs text-blue-400 font-mono animate-pulse">
               <span className="w-2 h-2 rounded-full bg-blue-500"></span>
               <span>Executing {activeScenarioName}... processing real ResNet18 embeddings through decision rules...</span>
+            </div>
+          )}
+        </div>
+
+        {/* ==================== 2A. LIVE IMAGE UPLOAD & MULTI-CUE PLATE SCANNER ==================== */}
+        <div className="bg-slate-900/85 border border-cyan-500/30 rounded-xl p-4 shadow-md space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center space-x-2">
+                <span className="w-2.5 h-2.5 rounded-full bg-cyan-400"></span>
+                <span className="font-mono text-sm font-bold text-white tracking-wide">
+                  INSTANT VEHICLE IMAGE SCANNER (MULTI-CUE + 2-LINE + HSRP OCR)
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Upload any vehicle photo (JPG/PNG/WebP/BMP, max 10 MB) to run YOLOv8 + multi-cue tilt-rectified plate detection, HSV plate-type &amp; color classification, watchlist check, and registry consistency audit.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={scanCameraId}
+                onChange={(e) => setScanCameraId(e.target.value)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200"
+              >
+                <option value="CAM-01">CAM-01 (Entry)</option>
+                <option value="CAM-02">CAM-02 (Material Yard)</option>
+                <option value="CAM-03">CAM-03 (Active Zone)</option>
+                <option value="CAM-04">CAM-04 (Exit)</option>
+              </select>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/bmp"
+                onChange={(e) => setScanFile(e.target.files?.[0] || null)}
+                className="text-xs font-mono text-slate-300 file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:font-mono file:bg-slate-800 file:text-cyan-300 hover:file:bg-slate-700"
+              />
+              <button
+                onClick={handleScanImage}
+                disabled={!scanFile || isScanningImage}
+                className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-mono text-xs font-bold transition disabled:opacity-50"
+              >
+                {isScanningImage ? 'SCANNING...' : 'SCAN PLATE'}
+              </button>
+            </div>
+          </div>
+
+          {scanError && (
+            <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-600/40 text-xs font-mono text-rose-300">
+              Scan Error: {scanError}
+            </div>
+          )}
+
+          {scanResult && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-slate-800">
+              <div className="bg-black rounded-lg border border-slate-800 overflow-hidden flex items-center justify-center max-h-72">
+                {scanResult.annotated_image_base64 && (
+                  <img src={scanResult.annotated_image_base64} alt="Annotated Scan" className="w-full h-full object-contain" />
+                )}
+              </div>
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {scanResult.results?.map((item, idx) => (
+                  <div key={idx} className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-amber-300 font-bold text-sm">
+                        {item.event.plate || item.event.raw_plate || item.event.status}
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${item.watchlist_match ? 'bg-rose-600 text-white' : 'bg-slate-800 text-cyan-300'}`}>
+                        {item.watchlist_match ? 'WATCHLIST HIT' : (item.event.plate_type || 'UNKNOWN')}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-[11px] text-slate-400">
+                      <span>Class: <strong className="text-slate-200 uppercase">{item.event.vehicle_class || 'N/A'}</strong></span>
+                      <span>Color: <strong className="text-slate-200">{item.event.vehicle_color || 'N/A'}</strong></span>
+                      <span>OCR: <strong className="text-emerald-400">{item.event.ocr_confidence != null ? `${Math.round(item.event.ocr_confidence * 100)}%` : '0%'}</strong></span>
+                      <span>Registry: <strong className="text-indigo-300">{item.registry_check?.status}</strong></span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -981,8 +1221,8 @@ export default function App() {
                 SECURITY ALERT AUDIT LOG
               </span>
 
-              {/* Filters */}
-              <div className="flex items-center space-x-2 text-xs font-mono">
+              {/* Filters & Exports */}
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                 <select
                   value={alertFilter.severity}
                   onChange={(e) => setAlertFilter((prev) => ({ ...prev, severity: e.target.value }))}
@@ -1000,12 +1240,30 @@ export default function App() {
                   className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-200 text-xs"
                 >
                   <option value="">All Alert Types</option>
+                  <option value="WATCHLIST_HIT">Watchlist Hit</option>
                   <option value="POSSIBLE_IDENTITY_MISMATCH">Identity Mismatch</option>
                   <option value="POSSIBLE_PLATE_SWAP">Plate Swap</option>
                   <option value="PERMIT_EXPIRED">Permit Expired</option>
                   <option value="UNAUTHORIZED_ZONE">Unauthorized Zone</option>
                   <option value="ROUTE_INTEGRITY_ANOMALY">Route Anomaly</option>
                 </select>
+
+                <a
+                  href={apiUrl('/api/export/alerts.csv')}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-[11px] transition"
+                >
+                  Alerts CSV
+                </a>
+                <a
+                  href={apiUrl('/api/export/detections.csv')}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-[11px] transition"
+                >
+                  Detections CSV
+                </a>
               </div>
             </div>
 
@@ -1040,14 +1298,39 @@ export default function App() {
                       </div>
                     </div>
 
-                    {al.vehicle_id && (
-                      <button
-                        onClick={() => openComparisonForVehicle(al.vehicle_id)}
-                        className="self-end sm:self-center px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono text-blue-300 shrink-0 transition"
-                      >
-                        Evidence &gt;
-                      </button>
-                    )}
+                    <div className="self-end sm:self-center flex items-center space-x-1.5 shrink-0">
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
+                        al.review_status === 'DISMISSED' ? 'bg-slate-800 text-slate-500' :
+                        al.review_status === 'ACKNOWLEDGED' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' :
+                        'bg-amber-950/60 text-amber-300 border border-amber-800/50'
+                      }`}>
+                        {al.review_status || 'PENDING'}
+                      </span>
+                      {al.review_status === 'PENDING' && (
+                        <>
+                          <button
+                            onClick={() => handleAlertAction(al.id, 'acknowledge')}
+                            className="px-2 py-1 rounded bg-emerald-900/40 hover:bg-emerald-800/60 border border-emerald-700/50 text-[10px] font-mono text-emerald-200 transition"
+                          >
+                            Ack
+                          </button>
+                          <button
+                            onClick={() => handleAlertAction(al.id, 'dismiss')}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-slate-300 transition"
+                          >
+                            Dismiss
+                          </button>
+                        </>
+                      )}
+                      {al.vehicle_id && (
+                        <button
+                          onClick={() => openComparisonForVehicle(al.vehicle_id)}
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono text-blue-300 transition"
+                        >
+                          Evidence &gt;
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))
               ) : (
@@ -1450,9 +1733,159 @@ export default function App() {
         </div>
       )}
 
+      {/* ==================== MODAL: WATCHLIST / HOTLIST MANAGER ==================== */}
+      {watchlistModal !== null && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-rose-700/60 rounded-2xl max-w-2xl w-full overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 bg-slate-800/90 border-b border-slate-700 flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-mono uppercase text-rose-400 font-bold">SECURITY HOTLIST</span>
+                <h3 className="text-sm font-mono font-bold text-white">WATCHLIST / FLAGGED PLATES ({watchlistModal.length})</h3>
+              </div>
+              <button onClick={() => setWatchlistModal(null)} className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-bold text-lg">&times;</button>
+            </div>
+            <div className="p-6 space-y-4 text-xs font-mono">
+              <form onSubmit={handleAddWatchlist} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <input
+                  type="text"
+                  placeholder="Plate (e.g. KA01AB1234)"
+                  value={newWatchlist.plate}
+                  onChange={(e) => setNewWatchlist((p) => ({ ...p, plate: e.target.value.toUpperCase() }))}
+                  className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-white"
+                  required
+                />
+                <select
+                  value={newWatchlist.category}
+                  onChange={(e) => setNewWatchlist((p) => ({ ...p, category: e.target.value }))}
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-200"
+                >
+                  <option value="STOLEN">STOLEN</option>
+                  <option value="BANNED">BANNED</option>
+                  <option value="EXPIRED_PERMIT">EXPIRED PERMIT</option>
+                  <option value="VIP_WATCH">VIP WATCH</option>
+                </select>
+                <input
+                  type="text"
+                  placeholder="Reason"
+                  value={newWatchlist.reason}
+                  onChange={(e) => setNewWatchlist((p) => ({ ...p, reason: e.target.value }))}
+                  className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-white"
+                  required
+                />
+                <button type="submit" className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold">
+                  + Add Plate
+                </button>
+              </form>
+              <div className="max-h-72 overflow-y-auto space-y-2">
+                {watchlistModal.length === 0 ? (
+                  <div className="text-center text-slate-500 py-6">No flagged plates on watchlist.</div>
+                ) : watchlistModal.map((item) => (
+                  <div key={item.id} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between">
+                    <div>
+                      <span className="text-rose-300 font-bold">{item.plate}</span>
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-rose-950 text-rose-200 text-[10px]">{item.category}</span>
+                      <div className="text-slate-400 text-[11px] mt-0.5">{item.reason}</div>
+                    </div>
+                    <button onClick={() => handleRemoveWatchlist(item.plate)} className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-900/50 text-slate-300 text-[10px]">
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: TAMPER-EVIDENT AUDIT LOG ==================== */}
+      {auditModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-emerald-700/60 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 bg-slate-800/90 border-b border-slate-700 flex items-center justify-between">
+              <div className="flex items-center space-x-3">
+                <div>
+                  <span className="text-[10px] font-mono uppercase text-emerald-400 font-bold">SHA-256 HASH CHAIN</span>
+                  <h3 className="text-sm font-mono font-bold text-white">TAMPER-EVIDENT SECURITY AUDIT LOG</h3>
+                </div>
+                <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${auditModal.integrity?.valid ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}>
+                  {auditModal.integrity?.valid ? `VERIFIED (${auditModal.integrity.entries_checked})` : 'TAMPER DETECTED'}
+                </span>
+              </div>
+              <button onClick={() => setAuditModal(null)} className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-bold text-lg">&times;</button>
+            </div>
+            <div className="p-6 max-h-96 overflow-y-auto space-y-2 text-xs font-mono">
+              {(auditModal.items || []).map((entry) => (
+                <div key={entry.id} className="p-2.5 rounded bg-slate-950 border border-slate-800 space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-emerald-300 font-bold">{entry.action} — {entry.target || 'N/A'}</span>
+                    <span className="text-slate-500 text-[10px]">{entry.timestamp}</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    Actor: {entry.actor} | Hash: <span className="text-cyan-400">{entry.entry_hash}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: PARIVAHAN / VAHAN INTEGRATION RESOURCES ==================== */}
+      {parivahanModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-indigo-600/60 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 bg-slate-800/90 border-b border-slate-700 flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-mono uppercase text-indigo-300 font-bold">DPDP ACT 2023 COMPLIANT</span>
+                <h3 className="text-sm font-mono font-bold text-white">PARIVAHAN / VAHAN 4.0 &amp; RC VERIFICATION API RESOURCES</h3>
+              </div>
+              <button onClick={() => setParivahanModal(null)} className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-300 font-bold text-lg">&times;</button>
+            </div>
+            <div className="p-6 max-h-[70vh] overflow-y-auto space-y-4 text-xs font-mono">
+              <div className="p-3 rounded bg-slate-950 border border-slate-800 flex items-center justify-between">
+                <span>Active Registry Backend: <strong className="text-amber-300 uppercase">{parivahanModal.active_backend}</strong></span>
+                <span className={parivahanModal.live_vahan_configured ? 'text-emerald-400 font-bold' : 'text-slate-400'}>
+                  {parivahanModal.live_vahan_configured ? 'LIVE API CONFIGURED' : 'DEMO MODE (NO API KEY)'}
+                </span>
+              </div>
+              <div>
+                <h4 className="text-indigo-300 font-bold mb-2">OFFICIAL GOVERNMENT PORTALS</h4>
+                <div className="space-y-2">
+                  {(parivahanModal.official_government || []).map((src, i) => (
+                    <div key={i} className="p-2.5 rounded bg-slate-950 border border-slate-800">
+                      <a href={src.url} target="_blank" rel="noreferrer" className="text-cyan-400 underline font-bold">{src.name}</a>
+                      <div className="text-slate-400 text-[11px] mt-0.5">{src.access_type} — {(src.capabilities || []).join(', ')}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <h4 className="text-indigo-300 font-bold mb-2">AUTHORIZED COMMERCIAL RC / INSURANCE API PROVIDERS</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(parivahanModal.authorized_commercial_providers || []).map((src, i) => (
+                    <div key={i} className="p-2.5 rounded bg-slate-950 border border-slate-800">
+                      <a href={src.url} target="_blank" rel="noreferrer" className="text-cyan-400 underline font-bold">{src.name}</a>
+                      <div className="text-slate-400 text-[10px] mt-0.5">{src.pricing_model}</div>
+                      <div className="text-slate-500 text-[10px] mt-0.5">{(src.capabilities || []).join(' • ')}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== FOOTER ==================== */}
-      <footer className="px-6 py-3 bg-slate-900 border-t border-slate-800 text-center text-xs font-mono text-slate-500">
-        IVACS V-TRACE &copy; 2026 CodeAvengers | Problem Statement OD-08 | Zero LLM Native CV Architecture
+      <footer className="px-6 py-3 bg-slate-900 border-t border-slate-800 text-center text-xs font-mono text-slate-500 space-y-1">
+        <div>IVACS V-TRACE v2.0 &copy; 2026 CodeAvengers | Problem Statement OD-08 | Zero LLM Native CV Architecture</div>
+        <div className="flex flex-wrap items-center justify-center gap-3 text-[11px]">
+          <a href={deployments.frontend_vercel} target="_blank" rel="noreferrer" className="text-cyan-400 hover:underline">Frontend: {deployments.frontend_vercel}</a>
+          <span>|</span>
+          <a href={deployments.backend_render} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline">Backend: {deployments.backend_render}</a>
+          <span>|</span>
+          <a href={deployments.repository} target="_blank" rel="noreferrer" className="text-slate-400 hover:underline">GitHub Repo</a>
+        </div>
       </footer>
     </div>
   );

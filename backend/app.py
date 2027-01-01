@@ -1,8 +1,13 @@
 """
-IVACS V-TRACE FastAPI Backend Application
-Exposes REST API endpoints for CCTV vehicle/plate detection, event retrieval, and background demo streaming.
+IVACS V-TRACE FastAPI Backend Application (Hardened & Enhanced)
+Exposes REST API endpoints for CCTV vehicle/plate detection, live image scanning,
+watchlist management, tamper-evident audit logging, Parivahan/VAHAN resources,
+and background demo/YouTube streaming.
 """
 
+import base64
+import csv
+import io
 import os
 import time
 import logging
@@ -10,7 +15,6 @@ import threading
 from typing import Optional, Dict, Any, List
 from contextlib import asynccontextmanager
 
-import gc
 import cv2
 import numpy as np
 import torch
@@ -21,11 +25,24 @@ try:
     torch.set_grad_enabled(False)
 except Exception:
     pass
-from fastapi import FastAPI, BackgroundTasks, Query, HTTPException, Response
+
+from fastapi import FastAPI, Depends, File, Query, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from backend.security import (
+    SecurityHeadersMiddleware,
+    RateLimitMiddleware,
+    resolve_safe_media_path,
+    validate_video_source_path,
+    validate_youtube_url,
+    validate_uploaded_image_bytes,
+    sanitize_csv_cell,
+    normalize_plate_input,
+    require_admin_key,
+)
 from backend.video.youtube_manager import youtube_stream_manager
 from backend.config import (
     BASE_DIR,
@@ -35,18 +52,19 @@ from backend.config import (
     DEFAULT_CAMERA_ID,
     EVIDENCE_DIR,
     DEMO_DIR,
-    SCENARIOS_DIR
+    SCENARIOS_DIR,
 )
 from backend.schemas.detection import (
     DetectionEvent,
     DetectionListResponse,
     DemoStatusResponse,
     HealthResponse,
-    ProcessingStatus
+    ProcessingStatus,
 )
 from backend.database.database import (
     init_db,
     get_all_detections,
+    get_detection_by_id,
     get_latest_detection,
     get_total_detections_count,
     get_all_vehicle_identities,
@@ -56,12 +74,20 @@ from backend.database.database import (
     get_latest_identity_observation,
     get_identity_observation_by_id,
     get_vehicle_comparison,
-    reset_demo_data,
     reset_demo_registry_data,
     get_all_permits,
     get_permits_for_plate,
     get_latest_observations_by_camera,
-    get_vehicle_history_timeline
+    get_vehicle_history_timeline,
+    get_camera_zones,
+    get_route_rules,
+    add_watchlist_entry,
+    get_watchlist,
+    get_watchlist_entry,
+    remove_watchlist_entry,
+    log_audit_event,
+    get_audit_log,
+    verify_audit_chain,
 )
 from backend.vehicle_identity.schemas import (
     VehicleIdentity,
@@ -70,16 +96,18 @@ from backend.vehicle_identity.schemas import (
     IdentityObservationListResponse,
     VehicleComparisonResponse,
     ScenarioStatusResponse,
-    ScenarioStartRequest
+    ScenarioStartRequest,
 )
 from backend.vehicle_registry import VehicleRegistryService, VehicleRegistryRecord
+from backend.vehicle_registry.vahan_registry import get_parivahan_resources
 from backend.site_context import SiteContextService, SitePermit
 from backend.alerts import (
     AlertService,
     AlertItem,
+    AlertType,
     VehicleTrustSnapshot,
     DashboardSummary,
-    LiveCameraCard
+    LiveCameraCard,
 )
 from backend.demo.scenario_manager import ScenarioManager
 from backend.video.mp4_source import MP4Source
@@ -91,6 +119,13 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("vtrace.api")
+
+DEPLOYED_LINKS = {
+    "repository": "https://github.com/jonekavish-dot/VISIONX_CODEAVENGERS_OD-08",
+    "frontend_vercel": os.getenv("PUBLIC_FRONTEND_URL", "https://numplatedetector.vercel.app"),
+    "backend_render": os.getenv("PUBLIC_BACKEND_URL", "https://visionx-codeavengers-od-08.onrender.com"),
+}
+
 
 # Thread-safe Demo Runner
 class DemoRunner:
@@ -119,7 +154,7 @@ class DemoRunner:
                 processed_count=self.processed_count,
                 detections_count=self.detections_count,
                 fps=round(self.fps, 1),
-                message=self.message
+                message=self.message,
             )
 
     def start(self, video_path: Optional[str] = None, camera_id: str = DEFAULT_CAMERA_ID) -> bool:
@@ -139,7 +174,7 @@ class DemoRunner:
             self._thread = threading.Thread(
                 target=self._run_pipeline,
                 args=(self.video_source, self.camera_id),
-                daemon=True
+                daemon=True,
             )
             self._thread.start()
             return True
@@ -153,7 +188,7 @@ class DemoRunner:
 
     def _run_pipeline(self, video_path: str, camera_id: str):
         logger.info(f"DemoRunner started on {video_path} (Camera: {camera_id})")
-        
+
         is_url = video_path.startswith(("http://", "https://", "rtsp://"))
         if not is_url and not os.path.exists(video_path):
             with self.lock:
@@ -186,15 +221,29 @@ class DemoRunner:
                 elapsed = now - start_time
                 current_fps = frames_since_start / max(0.001, elapsed)
 
-                # Process single frame
-                events, annotated_frame = get_frame_processor().process_frame(
+                events, _ = get_frame_processor().process_frame(
                     frame=frame,
                     frame_number=frame_num,
                     camera_id=camera_id,
-                    save_evidence=True
+                    save_evidence=True,
                 )
 
                 det_count = sum(1 for e in events if e.status == ProcessingStatus.DETECTED)
+
+                # Trigger watchlist hit alerts during video processing
+                for evt in events:
+                    if evt.plate:
+                        wl = get_watchlist_entry(evt.plate)
+                        if wl:
+                            alert_service.create_alert(
+                                alert_type=AlertType.WATCHLIST_HIT.value,
+                                camera_id=camera_id,
+                                zone=evt.zone,
+                                plate=evt.plate,
+                                vehicle_id=evt.vehicle_id,
+                                details=f"{wl.get('category', 'FLAGGED')}: {wl.get('reason', '')}",
+                                is_demo=True,
+                            )
 
                 with self.lock:
                     self.current_frame = frame_num
@@ -216,10 +265,7 @@ class DemoRunner:
             logger.info("DemoRunner loop ended.")
 
 
-# App Lifecycle
-# RouteIntegrityChecker is constructed by SiteContextService below and reads
-# route_rules during initialization. Ensure the schema exists before creating
-# application-wide services; lifespan initialization happens too late for that.
+# App Lifecycle & Lazy AI Initialization
 init_db()
 
 frame_processor: Optional[FrameProcessor] = None
@@ -228,7 +274,8 @@ demo_runner = DemoRunner()
 registry_service = VehicleRegistryService()
 context_service = SiteContextService()
 alert_service = AlertService(registry_service=registry_service, context_service=context_service)
-scenario_manager = ScenarioManager(alert_service=alert_service)
+scenario_manager = ScenarioManager(alert_service=alert_service, lazy_identity=True)
+
 
 def get_frame_processor() -> FrameProcessor:
     """Load the heavyweight AI pipeline on first use, not during web startup."""
@@ -240,115 +287,243 @@ def get_frame_processor() -> FrameProcessor:
                 scenario_manager.identity_service = frame_processor.identity_service
     return frame_processor
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Initializing IVACS V-TRACE Backend...")
     init_db()
     scenario_manager.alert_service = alert_service
-    logger.info("IVACS V-TRACE Backend ready; AI models will load on first processing request.")
+    logger.info("IVACS V-TRACE Backend ready; AI models load lazily on first inference request.")
     yield
     logger.info("Shutting down IVACS V-TRACE Backend...")
     demo_runner.stop()
     scenario_manager.stop_scenario()
     youtube_stream_manager.stop()
 
+
 app = FastAPI(
     title="IVACS V-TRACE API",
     description="Vehicle Trust, Route & Evidence Engine (Problem Statement OD-08)",
-    version="1.0.0",
-    lifespan=lifespan
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# CORS Middleware (Universal Cross-Origin Support for Vercel & Web Browsers)
+# Security & Rate-Limiting Middleware
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RateLimitMiddleware)
+
+# CORS Middleware (Configurable via CORS_ALLOW_ORIGINS env var; credentials disabled)
+raw_origins = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+allow_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allow_origins,
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=["*"],
 )
 
-
-# Mount evidence directory for serving images directly to UI / judges
+# Mount evidence and scenario directories safely
 app.mount("/evidence", StaticFiles(directory=str(EVIDENCE_DIR)), name="evidence")
 if SCENARIOS_DIR.exists():
     app.mount("/scenarios", StaticFiles(directory=str(SCENARIOS_DIR)), name="scenarios")
 
 
-# 1. Health Endpoint (Supports both /health and /api/health)
+# ==================== REQUEST SCHEMAS ====================
+
+class AlertReviewRequest(BaseModel):
+    reviewer_note: Optional[str] = Field(default=None, max_length=500)
+
+
+class WatchlistCreateRequest(BaseModel):
+    plate: str = Field(..., min_length=2, max_length=15)
+    reason: str = Field(..., min_length=2, max_length=300)
+    category: str = Field(default="FLAGGED", max_length=40)
+    severity: str = Field(default="CRITICAL", max_length=20)
+    added_by: str = Field(default="OPERATOR", max_length=60)
+
+
+class YouTubeStreamStartRequest(BaseModel):
+    url: str
+
+
+# ==================== CORE SYSTEM & DEPLOYMENT ENDPOINTS ====================
+
 @app.get("/health", response_model=HealthResponse)
 @app.get("/api/health", response_model=HealthResponse)
 def health_check():
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
     return HealthResponse(
         status="healthy",
         service="IVACS V-TRACE Engine",
-        version="1.0.0",
+        version="2.0.0",
         runtime_device=device,
-        models_loaded=(frame_processor is not None)
+        models_loaded=(frame_processor is not None),
     )
 
-# 2. Detections List Endpoint
+
+@app.get("/api/deployments")
+def get_deployment_info():
+    """Returns configured repository and cloud deployment links."""
+    return {
+        **DEPLOYED_LINKS,
+        "admin_auth_enabled": bool(os.getenv("VTRACE_ADMIN_API_KEY", "").strip()),
+        "registry_backend": os.getenv("REGISTRY_BACKEND", "demo").lower(),
+    }
+
+
+# ==================== DETECTIONS ENDPOINTS ====================
+
 @app.get("/api/detections", response_model=DetectionListResponse)
 def get_detections(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
     total = get_total_detections_count()
     items = get_all_detections(limit=limit, offset=offset)
     return DetectionListResponse(total=total, detections=items)
 
-# 3. Latest Detection Endpoint
+
 @app.get("/api/detections/latest", response_model=Optional[DetectionEvent])
 def get_latest():
-    latest = get_latest_detection()
-    return latest
+    return get_latest_detection()
 
-# 4. Demo Start Endpoint
+
+@app.get("/api/detections/{detection_id}", response_model=DetectionEvent)
+def get_single_detection(detection_id: int):
+    evt = get_detection_by_id(detection_id)
+    if not evt:
+        raise HTTPException(status_code=404, detail=f"Detection event with ID {detection_id} not found.")
+    return evt
+
+
+# ==================== LIVE IMAGE UPLOAD & PLATE SCANNER ====================
+
+@app.post("/api/detect/image")
+async def detect_uploaded_image(
+    file: UploadFile = File(...),
+    camera_id: str = Query(DEFAULT_CAMERA_ID),
+):
+    """
+    Runs the full multi-cue vehicle detection, plate localization, enhanced OCR,
+    plate-type & vehicle-color classification, watchlist check, and registry check
+    on an uploaded vehicle image (JPEG/PNG/WebP/BMP, max 10 MB).
+    """
+    data = await file.read()
+    validate_uploaded_image_bytes(file.filename or "", data)
+
+    np_arr = np.frombuffer(data, dtype=np.uint8)
+    frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        raise HTTPException(status_code=400, detail="Could not decode uploaded image.")
+
+    safe_cam = camera_id if camera_id in CAMERAS else DEFAULT_CAMERA_ID
+    events, annotated = get_frame_processor().process_frame(
+        frame=frame,
+        frame_number=0,
+        camera_id=safe_cam,
+        save_evidence=True,
+    )
+
+    enriched = []
+    for evt in events:
+        wl_match = get_watchlist_entry(evt.plate) if evt.plate else None
+        reg_check = registry_service.check_consistency(
+            evt.plate,
+            observed_class=evt.vehicle_class,
+            observed_colour=evt.vehicle_color,
+        )
+        if wl_match:
+            evt.watchlist_hit = True
+            alert_service.create_alert(
+                alert_type=AlertType.WATCHLIST_HIT.value,
+                camera_id=safe_cam,
+                zone=evt.zone,
+                plate=evt.plate,
+                vehicle_id=evt.vehicle_id,
+                details=f"{wl_match.get('category', 'FLAGGED')}: {wl_match.get('reason', '')}",
+                is_demo=False,
+            )
+            log_audit_event(
+                action="WATCHLIST_HIT",
+                actor="IMAGE_SCANNER",
+                target=evt.plate,
+                details={"camera_id": safe_cam, "vehicle_id": evt.vehicle_id},
+            )
+        enriched.append({
+            "event": evt.model_dump(),
+            "registry_check": reg_check.model_dump(),
+            "watchlist_match": wl_match,
+        })
+
+    ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    preview_b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
+
+    log_audit_event(
+        action="IMAGE_SCAN",
+        actor="OPERATOR",
+        target=file.filename or "upload",
+        details={"camera_id": safe_cam, "vehicles_found": len([e for e in events if e.status != ProcessingStatus.NO_VEHICLE])},
+    )
+
+    return {
+        "status": "success",
+        "camera_id": safe_cam,
+        "count": len(enriched),
+        "results": enriched,
+        "annotated_image_base64": f"data:image/jpeg;base64,{preview_b64}" if preview_b64 else None,
+    }
+
+
+# ==================== DEMO RUNNER & SCENARIOS ====================
+
 @app.post("/api/demo/start")
 def start_demo(
     video_path: Optional[str] = None,
-    camera_id: str = DEFAULT_CAMERA_ID
+    camera_id: str = DEFAULT_CAMERA_ID,
 ):
-    target_path = video_path or DEFAULT_DEMO_VIDEO
-    is_url = target_path.startswith(("http://", "https://", "rtsp://"))
-    if not is_url and not os.path.exists(target_path):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Video source not found at '{target_path}'. Please provide an existing file path or live RTSP/HTTP URL."
-        )
+    safe_target = validate_video_source_path(video_path or DEFAULT_DEMO_VIDEO)
+    safe_cam = camera_id if camera_id in CAMERAS else DEFAULT_CAMERA_ID
 
-    started = demo_runner.start(video_path=target_path, camera_id=camera_id)
+    started = demo_runner.start(video_path=safe_target, camera_id=safe_cam)
     if not started:
-        raise HTTPException(
-            status_code=409,
-            detail="Demo runner is already active."
-        )
+        raise HTTPException(status_code=409, detail="Demo runner is already active.")
 
-    return {"message": "Demo started successfully", "camera_id": camera_id, "video_source": target_path}
+    return {"message": "Demo started successfully", "camera_id": safe_cam, "video_source": os.path.basename(safe_target) if not safe_target.startswith(("http://", "https://", "rtsp://")) else safe_target}
 
-# 5. Demo Stop Endpoint
+
 @app.post("/api/demo/stop")
 def stop_demo():
     demo_runner.stop()
     return {"message": "Demo stop requested"}
 
-# 6. Demo Status Endpoint
+
 @app.get("/api/demo/status", response_model=DemoStatusResponse)
 def get_demo_status():
     return demo_runner.get_status()
 
-# 7. Cameras Endpoint
+
 @app.get("/api/cameras")
 def get_cameras():
     return list(CAMERAS.values())
 
-# 8. Vehicle Identities List Endpoint
+
+@app.get("/api/site/zones")
+def get_site_zones_endpoint():
+    return get_camera_zones()
+
+
+@app.get("/api/site/routes")
+def get_site_routes_endpoint():
+    return get_route_rules()
+
+
+# ==================== VEHICLES & IDENTITY ENDPOINTS ====================
+
 @app.get("/api/vehicles", response_model=VehicleIdentityListResponse)
 def get_vehicles():
     identities = get_all_vehicle_identities()
     return VehicleIdentityListResponse(total=len(identities), vehicles=identities)
 
-# 9. Single Vehicle Identity Endpoint
+
 @app.get("/api/vehicles/{vehicle_id}", response_model=VehicleIdentity)
 def get_vehicle(vehicle_id: str):
     identity = get_vehicle_identity_by_id(vehicle_id)
@@ -356,39 +531,37 @@ def get_vehicle(vehicle_id: str):
         raise HTTPException(status_code=404, detail=f"Vehicle identity '{vehicle_id}' not found.")
     return identity
 
-# 10. Vehicle Observation History Endpoint
+
 @app.get("/api/vehicles/{vehicle_id}/history")
 def get_vehicle_history(vehicle_id: str):
-    observations = get_identity_observations_for_vehicle(vehicle_id)
-    return observations
+    return get_identity_observations_for_vehicle(vehicle_id)
 
-# 10b. Enhanced Vehicle Sighting Timeline Endpoint
+
 @app.get("/api/vehicles/{vehicle_id}/timeline")
 def get_vehicle_timeline(vehicle_id: str):
     timeline = get_vehicle_history_timeline(vehicle_id)
     if not timeline:
-        # If no identity_observations found, check if vehicle identity exists
         identity = get_vehicle_identity_by_id(vehicle_id)
         if not identity:
             raise HTTPException(status_code=404, detail=f"Vehicle identity '{vehicle_id}' not found.")
     return {
         "vehicle_id": vehicle_id,
         "total_sightings": len(timeline),
-        "timeline": timeline
+        "timeline": timeline,
     }
 
-# 11. Identity Events List Endpoint
+
 @app.get("/api/identity-events", response_model=IdentityObservationListResponse)
 def get_identity_events(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
     items = get_all_identity_observations(limit=limit, offset=offset)
     return IdentityObservationListResponse(total=len(items), observations=items)
 
-# 12. Latest Identity Event Endpoint
+
 @app.get("/api/identity-events/latest", response_model=Optional[IdentityObservation])
 def get_latest_identity_event():
     return get_latest_identity_observation()
 
-# 13. Single Identity Event By ID Endpoint
+
 @app.get("/api/identity-events/{id}", response_model=IdentityObservation)
 def get_identity_event_by_id_endpoint(id: int):
     obs = get_identity_observation_by_id(id)
@@ -396,7 +569,7 @@ def get_identity_event_by_id_endpoint(id: int):
         raise HTTPException(status_code=404, detail=f"Identity event with ID {id} not found.")
     return obs
 
-# 14. Vehicle Visual Evidence Comparison Endpoint
+
 @app.get("/api/vehicles/{vehicle_id}/comparison", response_model=VehicleComparisonResponse)
 def get_vehicle_comparison_endpoint(vehicle_id: str):
     comp = get_vehicle_comparison(vehicle_id)
@@ -404,85 +577,85 @@ def get_vehicle_comparison_endpoint(vehicle_id: str):
         raise HTTPException(status_code=404, detail=f"Visual comparison data for vehicle '{vehicle_id}' not found.")
     return comp
 
-# 15. Demo Scenario Start Endpoint
+
 @app.post("/api/demo/scenario/start", response_model=ScenarioStatusResponse)
 def start_demo_scenario(req: ScenarioStartRequest):
     try:
         status = scenario_manager.start_scenario(req.scenario)
+        log_audit_event(
+            action="DEMO_SCENARIO_RUN",
+            actor="OPERATOR",
+            target=req.scenario.upper(),
+            details={"status": status.status.value},
+        )
         return status
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as ex:
         logger.error(f"Failed to execute demo scenario: {ex}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Scenario execution failed: {str(ex)}")
+        raise HTTPException(status_code=500, detail="Scenario execution failed.")
 
-# 16. Demo Scenario Stop Endpoint
+
 @app.post("/api/demo/scenario/stop")
 def stop_demo_scenario():
     scenario_manager.stop_scenario()
     return {"message": "Demo scenario stopped successfully"}
 
-# 17. Demo Scenario Status Endpoint
+
 @app.get("/api/demo/scenario/status", response_model=ScenarioStatusResponse)
 def get_demo_scenario_status():
     return scenario_manager.get_scenario_status()
 
-# 18. Demo Data Reset Endpoint (Safely clears only DEMO data)
-@app.post("/api/demo/reset")
+
+@app.post("/api/demo/reset", dependencies=[Depends(require_admin_key)])
 def reset_demo_endpoint():
     deleted_stats = scenario_manager.reset_demo()
+    log_audit_event(action="DEMO_RESET", actor="OPERATOR", target="DEMO_RECORDS", details=deleted_stats)
     return {
         "status": "success",
         "message": "Demo scenario data safely reset. Production records and database structure preserved.",
-        "deleted_records": deleted_stats
+        "deleted_records": deleted_stats,
     }
 
-# 19. Dashboard Summary Metrics Endpoint
+
+# ==================== DASHBOARD ENDPOINTS ====================
+
 @app.get("/api/dashboard/summary", response_model=DashboardSummary)
 def get_dashboard_summary_endpoint():
     return alert_service.get_dashboard_summary()
 
-# 20. Dashboard Live Camera Feeds Endpoint
+
 @app.get("/api/dashboard/live", response_model=Dict[str, LiveCameraCard])
 def get_dashboard_live_endpoint():
     return get_latest_observations_by_camera()
 
-# 20b. Consolidated Dashboard Telemetry Endpoint (Single-fetch optimized for Render Free Tier)
+
 @app.get("/api/dashboard/all")
 def get_dashboard_all_endpoint(
     alert_limit: int = Query(15, ge=1, le=100),
     severity: Optional[str] = None,
-    alert_type: Optional[str] = None
+    alert_type: Optional[str] = None,
 ):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     health_data = {
         "status": "healthy",
         "service": "IVACS V-TRACE Engine",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "runtime_device": device,
-        "models_loaded": (frame_processor is not None)
+        "models_loaded": (frame_processor is not None),
     }
-    summary_data = alert_service.get_dashboard_summary()
-    live_data = get_latest_observations_by_camera()
-    latest_detection = get_latest_detection()
-    alerts_data = alert_service.get_alerts(
-        limit=alert_limit,
-        severity=severity,
-        alert_type=alert_type
-    )
-    youtube_status = youtube_stream_manager.get_status()
-    
     return {
         "health": health_data,
-        "summary": summary_data,
-        "live": live_data,
-        "latest_detection": latest_detection,
-        "alerts": alerts_data,
-        "youtube": youtube_status
+        "summary": alert_service.get_dashboard_summary(),
+        "live": get_latest_observations_by_camera(),
+        "latest_detection": get_latest_detection(),
+        "alerts": alert_service.get_alerts(limit=alert_limit, severity=severity, alert_type=alert_type),
+        "youtube": youtube_stream_manager.get_status(),
+        "deployments": DEPLOYED_LINKS,
+        "watchlist_count": len(get_watchlist(active_only=True)),
     }
 
 
-# 21. Vehicle Trust Snapshot Endpoint
 @app.get("/api/vehicles/{vehicle_id}/trust-snapshot", response_model=VehicleTrustSnapshot)
 def get_vehicle_trust_snapshot_endpoint(vehicle_id: str):
     snapshot = alert_service.get_trust_snapshot(vehicle_id)
@@ -490,7 +663,9 @@ def get_vehicle_trust_snapshot_endpoint(vehicle_id: str):
         raise HTTPException(status_code=404, detail=f"Trust snapshot for vehicle '{vehicle_id}' not found.")
     return snapshot
 
-# 22. Security Alerts List Endpoint
+
+# ==================== ALERTS & REVIEW WORKFLOW ====================
+
 @app.get("/api/alerts", response_model=List[AlertItem])
 def get_alerts_endpoint(
     limit: int = Query(50, ge=1, le=500),
@@ -499,7 +674,7 @@ def get_alerts_endpoint(
     camera_id: Optional[str] = None,
     zone: Optional[str] = None,
     alert_type: Optional[str] = None,
-    severity: Optional[str] = None
+    severity: Optional[str] = None,
 ):
     return alert_service.get_alerts(
         limit=limit,
@@ -508,10 +683,10 @@ def get_alerts_endpoint(
         camera_id=camera_id,
         zone=zone,
         alert_type=alert_type,
-        severity=severity
+        severity=severity,
     )
 
-# 23. Single Alert By ID Endpoint
+
 @app.get("/api/alerts/{id}", response_model=AlertItem)
 def get_alert_by_id_endpoint(id: int):
     al = alert_service.get_alert_by_id(id)
@@ -519,68 +694,209 @@ def get_alert_by_id_endpoint(id: int):
         raise HTTPException(status_code=404, detail=f"Alert with ID {id} not found.")
     return al
 
-# 24. Vehicle Registry Lookup Endpoint
+
+@app.post("/api/alerts/{alert_id}/dismiss", response_model=AlertItem, dependencies=[Depends(require_admin_key)])
+def dismiss_alert_endpoint(alert_id: int, req: Optional[AlertReviewRequest] = None):
+    note = req.reviewer_note if req else None
+    updated = alert_service.update_alert_status(alert_id, "DISMISSED", note)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Alert with ID {alert_id} not found.")
+    log_audit_event(action="ALERT_DISMISSED", actor="OPERATOR", target=str(alert_id), details={"note": note or ""})
+    return updated
+
+
+@app.post("/api/alerts/{alert_id}/acknowledge", response_model=AlertItem, dependencies=[Depends(require_admin_key)])
+def acknowledge_alert_endpoint(alert_id: int, req: Optional[AlertReviewRequest] = None):
+    note = req.reviewer_note if req else None
+    updated = alert_service.update_alert_status(alert_id, "ACKNOWLEDGED", note)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Alert with ID {alert_id} not found.")
+    log_audit_event(action="ALERT_ACKNOWLEDGED", actor="OPERATOR", target=str(alert_id), details={"note": note or ""})
+    return updated
+
+
+# ==================== WATCHLIST / HOTLIST ENDPOINTS ====================
+
+@app.get("/api/watchlist")
+def list_watchlist_endpoint():
+    items = get_watchlist(active_only=True)
+    return {"total": len(items), "items": items}
+
+
+@app.post("/api/watchlist", dependencies=[Depends(require_admin_key)])
+def add_watchlist_endpoint(req: WatchlistCreateRequest):
+    clean_plate = normalize_plate_input(req.plate)
+    entry = add_watchlist_entry(
+        plate=clean_plate,
+        reason=req.reason,
+        category=req.category,
+        severity=req.severity,
+        added_by=req.added_by,
+    )
+    log_audit_event(
+        action="WATCHLIST_ADD",
+        actor=req.added_by,
+        target=clean_plate,
+        details={"category": req.category.upper(), "severity": req.severity.upper()},
+    )
+    return entry
+
+
+@app.delete("/api/watchlist/{plate}", dependencies=[Depends(require_admin_key)])
+def remove_watchlist_endpoint(plate: str):
+    clean_plate = normalize_plate_input(plate)
+    deleted = remove_watchlist_entry(clean_plate)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Plate '{clean_plate}' not found in watchlist.")
+    log_audit_event(action="WATCHLIST_REMOVE", actor="OPERATOR", target=clean_plate)
+    return {"status": "success", "removed_plate": clean_plate}
+
+
+# ==================== TAMPER-EVIDENT AUDIT LOG ====================
+
+@app.get("/api/audit-log")
+def get_audit_log_endpoint(limit: int = Query(50, ge=1, le=200)):
+    return {"items": get_audit_log(limit=limit), "integrity": verify_audit_chain()}
+
+
+@app.get("/api/audit-log/verify")
+def verify_audit_log_endpoint():
+    return verify_audit_chain()
+
+
+# ==================== REGISTRY & PARIVAHAN RESOURCES ====================
+
+@app.get("/api/registry/parivahan/resources")
+def parivahan_resources_endpoint():
+    return get_parivahan_resources()
+
+
 @app.get("/api/registry/vehicle/{plate}", response_model=VehicleRegistryRecord)
 def get_registry_vehicle_endpoint(plate: str):
-    rec = registry_service.get_vehicle_by_plate(plate)
+    clean_plate = normalize_plate_input(plate)
+    rec = registry_service.get_vehicle_by_plate(clean_plate)
     if not rec:
-        raise HTTPException(status_code=404, detail=f"Plate '{plate}' not found in demo vehicle registry.")
+        raise HTTPException(status_code=404, detail=f"Plate '{clean_plate}' not found in demo vehicle registry.")
     return rec
 
-# 25. Reset Demo Vehicle Registry Endpoint
-@app.post("/api/demo/registry/reset")
+
+@app.post("/api/demo/registry/reset", dependencies=[Depends(require_admin_key)])
 def reset_demo_registry_endpoint():
     count = reset_demo_registry_data()
+    log_audit_event(action="REGISTRY_RESET", actor="OPERATOR", target="DEMO_REGISTRY", details={"reseeded": count})
     return {"status": "success", "message": "Demo vehicle registry reset to seed values.", "reseeded_records": count}
 
-# 26. Site Permits List Endpoint
+
+# ==================== PERMITS ====================
+
 @app.get("/api/permits", response_model=List[SitePermit])
 def get_all_permits_endpoint(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
     rows = get_all_permits(limit=limit, offset=offset)
     return [SitePermit(**r) for r in rows]
 
-# 27. Single Vehicle Permit Endpoint
+
 @app.get("/api/permits/{plate}", response_model=List[SitePermit])
 def get_vehicle_permits_endpoint(plate: str):
-    rows = get_permits_for_plate(plate)
+    clean_plate = normalize_plate_input(plate)
+    rows = get_permits_for_plate(clean_plate)
     return [SitePermit(**r) for r in rows]
 
-# 28. Universal Media Asset Serving Endpoint
+
+# ==================== CSV EVIDENCE EXPORTS (Formula-Injection Safe) ====================
+
+@app.get("/api/export/alerts.csv")
+def export_alerts_csv(limit: int = Query(200, ge=1, le=1000)):
+    rows = alert_service.get_alerts(limit=limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "severity", "type", "plate", "vehicle_id", "camera_id", "zone", "review_status", "timestamp", "title", "reason"])
+    for a in rows:
+        writer.writerow([
+            sanitize_csv_cell(a.id),
+            sanitize_csv_cell(a.severity),
+            sanitize_csv_cell(a.type),
+            sanitize_csv_cell(a.plate),
+            sanitize_csv_cell(a.vehicle_id),
+            sanitize_csv_cell(a.camera_id),
+            sanitize_csv_cell(a.zone),
+            sanitize_csv_cell(a.review_status),
+            sanitize_csv_cell(a.timestamp),
+            sanitize_csv_cell(a.title),
+            sanitize_csv_cell(a.reason),
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="vtrace_alerts.csv"'},
+    )
+
+
+@app.get("/api/export/detections.csv")
+def export_detections_csv(limit: int = Query(200, ge=1, le=1000)):
+    rows = get_all_detections(limit=limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "camera_id", "zone", "status", "plate", "raw_plate", "plate_type", "vehicle_class", "vehicle_color", "ocr_confidence", "vehicle_id", "identity_event", "timestamp"])
+    for d in rows:
+        writer.writerow([
+            sanitize_csv_cell(d.id),
+            sanitize_csv_cell(d.camera_id),
+            sanitize_csv_cell(d.zone),
+            sanitize_csv_cell(d.status.value if hasattr(d.status, "value") else d.status),
+            sanitize_csv_cell(d.plate),
+            sanitize_csv_cell(d.raw_plate),
+            sanitize_csv_cell(d.plate_type),
+            sanitize_csv_cell(d.vehicle_class),
+            sanitize_csv_cell(d.vehicle_color),
+            sanitize_csv_cell(d.ocr_confidence),
+            sanitize_csv_cell(d.vehicle_id),
+            sanitize_csv_cell(d.identity_event),
+            sanitize_csv_cell(d.timestamp),
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="vtrace_detections.csv"'},
+    )
+
+
+# ==================== SECURE MEDIA ASSET SERVING ====================
+
 @app.get("/api/media")
-def get_media_file(path: str = Query(..., description="File path to media image")):
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail=f"Media file '{path}' not found.")
-    return FileResponse(path)
+def get_media_file(path: str = Query(..., description="Relative or safe media path inside evidence/demo")):
+    safe_path = resolve_safe_media_path(path)
+    if not safe_path.exists() or not safe_path.is_file():
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    return FileResponse(str(safe_path))
 
-# ==========================================================
-# PUBLIC YOUTUBE LIVESTREAM ENDPOINTS (LIVE INTERNET CAMERA)
-# ==========================================================
 
-class YouTubeStreamStartRequest(BaseModel):
-    url: str
+# ==================== PUBLIC YOUTUBE LIVESTREAM ENDPOINTS ====================
 
 @app.post("/api/live/youtube/start")
 @app.post("/api/live/youtube/start/")
 def start_youtube_stream(req: YouTubeStreamStartRequest):
-    if not req.url or not req.url.strip():
-        raise HTTPException(status_code=400, detail="A valid YouTube live stream URL is required.")
-    
+    safe_url = validate_youtube_url(req.url)
     res = youtube_stream_manager.start(
-        url=req.url.strip(),
+        url=safe_url,
         frame_processor=get_frame_processor(),
-        alert_service=alert_service
+        alert_service=alert_service,
     )
     return res
+
 
 @app.post("/api/live/youtube/stop")
 @app.post("/api/live/youtube/stop/")
 def stop_youtube_stream():
     return youtube_stream_manager.stop()
 
+
 @app.get("/api/live/youtube/status")
 @app.get("/api/live/youtube/status/")
 def get_youtube_stream_status():
     return youtube_stream_manager.get_status()
+
 
 @app.get("/api/live/youtube/frame")
 @app.get("/api/live/youtube/frame/")
@@ -597,7 +913,7 @@ def get_youtube_stream_frame():
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate, max-age=0"}
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate, max-age=0"},
     )
 
 
@@ -612,10 +928,12 @@ def get_youtube_stream_latest():
         "is_live": status_info["is_live"],
         "stream_type": status_info["stream_type"],
         "label": status_info["label"],
-        "latest_event": latest_evt
+        "latest_event": latest_evt,
     }
 
-# 34. Mount Frontend Command Center Web Application
+
+# ==================== FRONTEND STATIC APP ====================
+
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

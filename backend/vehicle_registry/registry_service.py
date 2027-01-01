@@ -4,10 +4,12 @@ Coordinates registry lookups and deterministic consistency comparisons between
 real-time CCTV visual detections and registry records.
 """
 
+import os
 import logging
 from typing import Optional, List
 from backend.vehicle_registry.base_registry import VehicleRegistry
 from backend.vehicle_registry.demo_registry import DemoVehicleRegistry
+from backend.vehicle_registry.vahan_registry import VahanVehicleRegistry
 from backend.vehicle_registry.schemas import (
     VehicleRegistryRecord,
     RegistryConsistencyResult,
@@ -31,7 +33,19 @@ class VehicleRegistryService:
     """
 
     def __init__(self, registry: Optional[VehicleRegistry] = None):
-        self.registry = registry or DemoVehicleRegistry()
+        if registry is not None:
+            self.registry = registry
+        else:
+            backend = os.getenv("REGISTRY_BACKEND", "demo").strip().lower()
+            if backend in ("vahan", "apisetu"):
+                vahan = VahanVehicleRegistry()
+                if vahan.is_connected:
+                    self.registry = vahan
+                else:
+                    logger.warning("REGISTRY_BACKEND=%s requested but credentials missing; falling back to DemoVehicleRegistry.", backend)
+                    self.registry = DemoVehicleRegistry()
+            else:
+                self.registry = DemoVehicleRegistry()
 
     def get_vehicle_by_plate(self, plate: str) -> Optional[VehicleRegistryRecord]:
         """Queries the active vehicle registry."""

@@ -21,6 +21,7 @@ class AlertType(str, Enum):
     UNAUTHORIZED_ZONE = "UNAUTHORIZED_ZONE"
     ROUTE_INTEGRITY_ANOMALY = "ROUTE_INTEGRITY_ANOMALY"
     UNKNOWN_VEHICLE = "UNKNOWN_VEHICLE"
+    WATCHLIST_HIT = "WATCHLIST_HIT"
 
 class AlertItem(BaseModel):
     id: Optional[int] = None
@@ -37,6 +38,8 @@ class AlertItem(BaseModel):
     requires_manual_review: bool = True
     evidence_references: Dict[str, Any] = Field(default_factory=dict)
     review_status: str = "PENDING"
+    reviewer_note: Optional[str] = None
+    updated_at: Optional[str] = None
     is_demo: bool = False
 
 class VehicleTrustSnapshot(BaseModel):
@@ -58,6 +61,9 @@ class VehicleTrustSnapshot(BaseModel):
     route_status: str
     overall_event: str
     requires_review: bool
+    risk_score: int = 0
+    risk_factors: List[str] = Field(default_factory=list)
+    watchlist_hit: bool = False
     evidence: Optional[Dict[str, Any]] = None
 
 class DashboardSummary(BaseModel):

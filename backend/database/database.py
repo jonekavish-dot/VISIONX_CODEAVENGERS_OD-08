@@ -7,6 +7,7 @@ Handles detections, persistent vehicle identities, and identity observations.
 import os
 import sqlite3
 import json
+import hashlib
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 from datetime import datetime
 from backend.config import DB_PATH
@@ -16,8 +17,13 @@ if TYPE_CHECKING:
     from backend.vehicle_identity.schemas import VehicleIdentity, IdentityObservation, IdentityEventType
 
 def get_connection():
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+    except sqlite3.Error:
+        pass
     return conn
 
 def init_db():
@@ -60,7 +66,11 @@ def init_db():
         ("visual_similarity", "REAL"),
         ("identity_event", "TEXT"),
         ("identity_match_status", "TEXT"),
-        ("is_demo", "INTEGER DEFAULT 0")
+        ("is_demo", "INTEGER DEFAULT 0"),
+        ("plate_type", "TEXT"),
+        ("vehicle_color", "TEXT"),
+        ("consensus_votes", "INTEGER"),
+        ("watchlist_hit", "INTEGER DEFAULT 0")
     ]:
         if col_name not in existing_cols:
             cursor.execute(f"ALTER TABLE detections ADD COLUMN {col_name} {col_type}")
@@ -200,10 +210,54 @@ def init_db():
         requires_manual_review INTEGER NOT NULL DEFAULT 1,
         evidence_json TEXT NOT NULL DEFAULT '{}',
         review_status TEXT NOT NULL DEFAULT 'PENDING',
+        reviewer_note TEXT,
+        updated_at TEXT,
         is_demo INTEGER DEFAULT 0,
         created_at TEXT NOT NULL
     )
     """)
+    alert_cols = [r[1] for r in cursor.execute("PRAGMA table_info(alerts)").fetchall()]
+    for col_name, col_type in [
+        ("reviewer_note", "TEXT"),
+        ("updated_at", "TEXT")
+    ]:
+        if col_name not in alert_cols:
+            cursor.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_type}")
+
+    # 10. Watchlist / Hotlist Table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS watchlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plate TEXT UNIQUE NOT NULL,
+        category TEXT NOT NULL DEFAULT 'FLAGGED',
+        severity TEXT NOT NULL DEFAULT 'CRITICAL',
+        reason TEXT NOT NULL,
+        added_by TEXT NOT NULL DEFAULT 'OPERATOR',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    # 11. Tamper-Evident SHA-256 Hash-Chained Audit Log Table
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        target TEXT,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        prev_hash TEXT NOT NULL,
+        entry_hash TEXT NOT NULL
+    )
+    """)
+
+    # Performance indexes
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_detections_camera_id ON detections(camera_id, id DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_detections_plate ON detections(plate)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_obs_vehicle_id ON identity_observations(vehicle_identity_id, id DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_alerts_filters ON alerts(severity, alert_type, id DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_transit_vehicle_id ON vehicle_transit_history(vehicle_id, id DESC)")
 
     conn.commit()
     conn.close()
@@ -227,8 +281,9 @@ def insert_detection(event: DetectionEvent) -> int:
         vehicle_class, vehicle_confidence, plate, raw_plate,
         plate_confidence, ocr_confidence, vehicle_bbox, plate_bbox,
         vehicle_crop_path, plate_crop_path, frame_path, annotated_frame_path,
-        vehicle_id, visual_similarity, identity_event, identity_match_status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        vehicle_id, visual_similarity, identity_event, identity_match_status,
+        plate_type, vehicle_color, consensus_votes, watchlist_hit, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         event.camera_id,
         event.zone,
@@ -251,6 +306,10 @@ def insert_detection(event: DetectionEvent) -> int:
         event.visual_similarity,
         event.identity_event,
         event.identity_match_status,
+        event.plate_type,
+        event.vehicle_color,
+        event.consensus_votes,
+        1 if event.watchlist_hit else 0,
         event.created_at or datetime.now().isoformat()
     ))
     conn.commit()
@@ -273,6 +332,10 @@ def row_to_event(row: sqlite3.Row) -> DetectionEvent:
     visual_similarity = row["visual_similarity"] if "visual_similarity" in keys else None
     identity_event = row["identity_event"] if "identity_event" in keys else None
     identity_match_status = row["identity_match_status"] if "identity_match_status" in keys else None
+    plate_type = row["plate_type"] if "plate_type" in keys else None
+    vehicle_color = row["vehicle_color"] if "vehicle_color" in keys else None
+    consensus_votes = row["consensus_votes"] if "consensus_votes" in keys else None
+    watchlist_hit = bool(row["watchlist_hit"]) if "watchlist_hit" in keys and row["watchlist_hit"] is not None else None
         
     return DetectionEvent(
         id=row["id"],
@@ -297,8 +360,20 @@ def row_to_event(row: sqlite3.Row) -> DetectionEvent:
         visual_similarity=visual_similarity,
         identity_event=identity_event,
         identity_match_status=identity_match_status,
+        plate_type=plate_type,
+        vehicle_color=vehicle_color,
+        consensus_votes=consensus_votes,
+        watchlist_hit=watchlist_hit,
         created_at=row["created_at"]
     )
+
+def get_detection_by_id(detection_id: int) -> Optional[DetectionEvent]:
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM detections WHERE id = ?", (detection_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row_to_event(row) if row else None
 
 def get_all_detections(limit: int = 100, offset: int = 0) -> List[DetectionEvent]:
     conn = get_connection()
@@ -960,6 +1035,163 @@ def get_alert_by_id(alert_id: int) -> Optional[Dict[str, Any]]:
         d["requires_manual_review"] = bool(d.get("requires_manual_review", 1))
         return d
     return None
+
+def update_alert_review_status(
+    alert_id: int,
+    review_status: str,
+    reviewer_note: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    now_iso = datetime.now().isoformat()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE alerts
+        SET review_status = ?, reviewer_note = ?, updated_at = ?
+        WHERE id = ?
+    """, (review_status.upper(), reviewer_note, now_iso, alert_id))
+    updated = cursor.rowcount
+    conn.commit()
+    conn.close()
+    if not updated:
+        return None
+    return get_alert_by_id(alert_id)
+
+
+# ==================== WATCHLIST / HOTLIST OPERATIONS ====================
+
+def add_watchlist_entry(
+    plate: str,
+    reason: str,
+    category: str = "FLAGGED",
+    severity: str = "CRITICAL",
+    added_by: str = "OPERATOR"
+) -> Dict[str, Any]:
+    clean = plate.strip().upper().replace(" ", "").replace("-", "")
+    now_iso = datetime.now().isoformat()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO watchlist (plate, category, severity, reason, added_by, active, created_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(plate) DO UPDATE SET
+            category = excluded.category,
+            severity = excluded.severity,
+            reason = excluded.reason,
+            added_by = excluded.added_by,
+            active = 1
+    """, (clean, category.upper(), severity.upper(), reason.strip(), added_by, now_iso))
+    conn.commit()
+    cursor.execute("SELECT * FROM watchlist WHERE plate = ?", (clean,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row)
+
+def get_watchlist(active_only: bool = True) -> List[Dict[str, Any]]:
+    conn = get_connection()
+    cursor = conn.cursor()
+    if active_only:
+        cursor.execute("SELECT * FROM watchlist WHERE active = 1 ORDER BY id DESC")
+    else:
+        cursor.execute("SELECT * FROM watchlist ORDER BY id DESC")
+    rows = cursor.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def get_watchlist_entry(plate: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not plate:
+        return None
+    clean = plate.strip().upper().replace(" ", "").replace("-", "")
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM watchlist WHERE plate = ? AND active = 1 LIMIT 1", (clean,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def remove_watchlist_entry(plate: str) -> bool:
+    clean = plate.strip().upper().replace(" ", "").replace("-", "")
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM watchlist WHERE plate = ?", (clean,))
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+# ==================== TAMPER-EVIDENT AUDIT LOG (SHA-256 HASH CHAIN) ====================
+
+def _compute_audit_hash(prev_hash: str, timestamp: str, action: str, actor: str, target: str, details_json: str) -> str:
+    payload = f"{prev_hash}|{timestamp}|{action}|{actor}|{target}|{details_json}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+def log_audit_event(
+    action: str,
+    actor: str = "SYSTEM",
+    target: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    now_iso = datetime.now().isoformat()
+    details_json = json.dumps(details or {}, sort_keys=True)
+    target_str = target or ""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+    last = cursor.fetchone()
+    prev_hash = last["entry_hash"] if last else "GENESIS"
+    entry_hash = _compute_audit_hash(prev_hash, now_iso, action, actor, target_str, details_json)
+    cursor.execute("""
+        INSERT INTO audit_log (timestamp, action, actor, target, details_json, prev_hash, entry_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (now_iso, action, actor, target_str, details_json, prev_hash, entry_hash))
+    entry_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return {
+        "id": entry_id,
+        "timestamp": now_iso,
+        "action": action,
+        "actor": actor,
+        "target": target_str,
+        "details": details or {},
+        "prev_hash": prev_hash,
+        "entry_hash": entry_hash
+    }
+
+def get_audit_log(limit: int = 50) -> List[Dict[str, Any]]:
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["details"] = json.loads(d.get("details_json", "{}"))
+        except Exception:
+            d["details"] = {}
+        out.append(d)
+    return out
+
+def verify_audit_chain() -> Dict[str, Any]:
+    """Recomputes every SHA-256 hash link to detect any out-of-band database tampering."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM audit_log ORDER BY id ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    expected_prev = "GENESIS"
+    for row in rows:
+        if row["prev_hash"] != expected_prev:
+            return {"valid": False, "entries_checked": len(rows), "broken_at_id": row["id"], "reason": "prev_hash mismatch"}
+        recomputed = _compute_audit_hash(
+            row["prev_hash"], row["timestamp"], row["action"], row["actor"], row["target"] or "", row["details_json"]
+        )
+        if recomputed != row["entry_hash"]:
+            return {"valid": False, "entries_checked": len(rows), "broken_at_id": row["id"], "reason": "entry_hash mismatch"}
+        expected_prev = row["entry_hash"]
+    return {"valid": True, "entries_checked": len(rows), "head_hash": expected_prev}
 
 def get_dashboard_summary_counts() -> Dict[str, int]:
     """Computes real-time telemetry metrics for command center KPI cards."""

@@ -43,9 +43,12 @@ class ScenarioManager:
     def __init__(
         self,
         identity_service: Optional[VehicleIdentityService] = None,
-        alert_service: Optional[AlertService] = None
+        alert_service: Optional[AlertService] = None,
+        lazy_identity: bool = False
     ):
-        self.identity_service = identity_service or VehicleIdentityService()
+        self._identity_service: Optional[VehicleIdentityService] = identity_service
+        if self._identity_service is None and not lazy_identity:
+            self._identity_service = VehicleIdentityService()
         self.alert_service = alert_service or AlertService()
         self.current_scenario: Optional[str] = None
         self.step: int = 0
@@ -55,6 +58,19 @@ class ScenarioManager:
         self.last_observation: Optional[IdentityObservation] = None
         self.last_comparison: Optional[VehicleComparisonResponse] = None
         self._lock = threading.Lock()
+        self._run_lock = threading.Lock()
+
+    @property
+    def identity_service(self) -> VehicleIdentityService:
+        if self._identity_service is None:
+            with self._lock:
+                if self._identity_service is None:
+                    self._identity_service = VehicleIdentityService()
+        return self._identity_service
+
+    @identity_service.setter
+    def identity_service(self, value: Optional[VehicleIdentityService]):
+        self._identity_service = value
 
 
     def get_scenario_status(self) -> ScenarioStatusResponse:
@@ -87,9 +103,10 @@ class ScenarioManager:
             self.message = "Demo records safely cleared."
             self.last_observation = None
             self.last_comparison = None
-            self.identity_service.clear_cooldown()
+            if self._identity_service is not None:
+                self._identity_service.clear_cooldown()
+                self._identity_service._refresh_cache()
             self.alert_service.clear_cooldown()
-            self.identity_service._refresh_cache()
             return stats
 
     def start_scenario(self, scenario_name: str) -> ScenarioStatusResponse:

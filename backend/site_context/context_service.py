@@ -4,6 +4,7 @@ Unifies permits, zones, and route integrity verification into a single service.
 """
 
 import logging
+from datetime import datetime
 from typing import Optional, Dict, Any
 from backend.site_context.permits import PermitManager
 from backend.site_context.route_rules import RouteIntegrityChecker

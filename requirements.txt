@@ -1,6 +1,7 @@
 # IVACS V-TRACE Core Production Dependencies
 fastapi>=0.100.0
 uvicorn[standard]>=0.20.0
+python-multipart>=0.0.6
 pydantic>=2.0.0
 torch>=2.0.0
 torchvision>=0.15.0

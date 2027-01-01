@@ -22,7 +22,9 @@ from backend.database.database import (
     get_vehicle_identity_by_id,
     get_identity_observations_for_vehicle,
     get_vehicle_comparison,
-    get_dashboard_summary_counts
+    get_dashboard_summary_counts,
+    update_alert_review_status,
+    get_watchlist_entry
 )
 from backend.vehicle_registry.registry_service import VehicleRegistryService
 from backend.site_context.context_service import SiteContextService
@@ -155,6 +157,8 @@ class AlertService:
                 requires_manual_review=r["requires_manual_review"],
                 evidence_references=r.get("evidence_references", {}),
                 review_status=r.get("review_status", "PENDING"),
+                reviewer_note=r.get("reviewer_note"),
+                updated_at=r.get("updated_at"),
                 is_demo=bool(r.get("is_demo", 0))
             )
             for r in rows
@@ -179,6 +183,37 @@ class AlertService:
             requires_manual_review=r["requires_manual_review"],
             evidence_references=r.get("evidence_references", {}),
             review_status=r.get("review_status", "PENDING"),
+            reviewer_note=r.get("reviewer_note"),
+            updated_at=r.get("updated_at"),
+            is_demo=bool(r.get("is_demo", 0))
+        )
+
+    def update_alert_status(
+        self,
+        alert_id: int,
+        review_status: str,
+        reviewer_note: Optional[str] = None
+    ) -> Optional[AlertItem]:
+        r = update_alert_review_status(alert_id, review_status, reviewer_note)
+        if not r:
+            return None
+        return AlertItem(
+            id=r["id"],
+            type=r["alert_type"],
+            severity=r["severity"],
+            vehicle_id=r["vehicle_id"],
+            plate=r["plate"],
+            camera_id=r["camera_id"],
+            zone=r["zone"],
+            timestamp=r["timestamp"],
+            title=r["title"],
+            reason=r["reason"],
+            action_required=r["action_required"],
+            requires_manual_review=r["requires_manual_review"],
+            evidence_references=r.get("evidence_references", {}),
+            review_status=r.get("review_status", "PENDING"),
+            reviewer_note=r.get("reviewer_note"),
+            updated_at=r.get("updated_at"),
             is_demo=bool(r.get("is_demo", 0))
         )
 
@@ -211,36 +246,77 @@ class AlertService:
         permit_status = permit_res.status.value
         zone_status = "AUTHORIZED" if permit_res.status == PermitCheckStatus.AUTHORIZED else "UNAUTHORIZED_ZONE"
 
-        # 3. Check Route Status
+        # 3. Check Route Status (read-only: never mutate DB on GET trust-snapshot)
         recent_transits = self.context_service.route_checker.check_route(
             vehicle_id=vehicle_id,
             plate=plate,
             camera_id=camera_id,
             current_zone=zone,
             timestamp_str=timestamp,
-            is_demo=True
+            is_demo=bool(v_rec.is_demo) if v_rec else False,
+            record_transit=False
         )
         route_status = recent_transits.status.value
 
-        # 4. Synthesize Overall Event & Review Requirement
+        # 3b. Check Watchlist / Hotlist
+        wl_entry = get_watchlist_entry(plate) if plate else None
+        watchlist_hit = wl_entry is not None
+
+        # 4. Deterministic Explainable Risk Score (0-100, Zero LLM)
+        risk_score = 0
+        risk_factors: List[str] = []
         requires_review = False
         overall_event = "NORMAL"
 
-        if id_event in ["POSSIBLE_IDENTITY_MISMATCH", "POSSIBLE_PLATE_SWAP"]:
-            overall_event = "IDENTITY_INCONSISTENCY"
+        if watchlist_hit:
+            risk_score += 55
+            risk_factors.append(f"WATCHLIST_HIT ({wl_entry.get('category', 'FLAGGED')}: {wl_entry.get('reason', '')})")
+            overall_event = "WATCHLIST_ALERT"
             requires_review = True
-        elif registry_status == "REGISTRY_ATTRIBUTE_MISMATCH":
-            overall_event = "REGISTRY_MISMATCH"
+
+        if id_event == "POSSIBLE_IDENTITY_MISMATCH":
+            risk_score += 45
+            risk_factors.append(f"IDENTITY_MISMATCH (similarity {sim_val:.2f} < 0.85)")
+            if overall_event == "NORMAL":
+                overall_event = "IDENTITY_INCONSISTENCY"
             requires_review = True
-        elif permit_status in ["PERMIT_EXPIRED", "UNAUTHORIZED_ZONE"]:
-            overall_event = "PERMIT_VIOLATION"
-            requires_review = True
-        elif route_status == "ROUTE_INTEGRITY_ANOMALY":
-            overall_event = "ROUTE_ANOMALY"
+        elif id_event == "POSSIBLE_PLATE_SWAP":
+            risk_score += 40
+            risk_factors.append(f"POSSIBLE_PLATE_SWAP (visual match {sim_val:.2f} under different plate)")
+            if overall_event == "NORMAL":
+                overall_event = "IDENTITY_INCONSISTENCY"
             requires_review = True
         elif id_event == "PLATE_UNREADABLE_VEHICLE_MATCH":
-            overall_event = "CONTINUOUS_VISUAL_TRACK"
-            requires_review = False
+            risk_score += 10
+            risk_factors.append("PLATE_UNREADABLE_RECOVERED_BY_REID")
+            if overall_event == "NORMAL":
+                overall_event = "CONTINUOUS_VISUAL_TRACK"
+
+        if registry_status == "REGISTRY_ATTRIBUTE_MISMATCH":
+            risk_score += 25
+            risk_factors.append("REGISTRY_ATTRIBUTE_MISMATCH")
+            if overall_event == "NORMAL":
+                overall_event = "REGISTRY_MISMATCH"
+            requires_review = True
+        elif registry_status == "REGISTRY_RECORD_NOT_FOUND":
+            risk_score += 10
+            risk_factors.append("REGISTRY_RECORD_NOT_FOUND")
+
+        if permit_status in ["PERMIT_EXPIRED", "UNAUTHORIZED_ZONE"]:
+            risk_score += 25
+            risk_factors.append(f"PERMIT_{permit_status}")
+            if overall_event == "NORMAL":
+                overall_event = "PERMIT_VIOLATION"
+            requires_review = True
+
+        if route_status == "ROUTE_INTEGRITY_ANOMALY":
+            risk_score += 25
+            risk_factors.append("ROUTE_INTEGRITY_ANOMALY")
+            if overall_event == "NORMAL":
+                overall_event = "ROUTE_ANOMALY"
+            requires_review = True
+
+        risk_score = min(100, risk_score)
 
         # Gather evidence references
         evidence = None
@@ -263,6 +339,9 @@ class AlertService:
             route_status=route_status,
             overall_event=overall_event,
             requires_review=requires_review,
+            risk_score=risk_score,
+            risk_factors=risk_factors,
+            watchlist_hit=watchlist_hit,
             evidence=evidence
         )
 

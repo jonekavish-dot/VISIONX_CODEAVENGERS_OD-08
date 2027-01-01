@@ -93,20 +93,41 @@ class VehicleIdentityService:
         best_similarity = 0.0
         plate_match_candidate: Optional[VehicleIdentity] = None
         plate_match_sim = 0.0
+        plate_match_priority = -1
 
         for cand in self._identities:
             if not cand.embedding:
                 continue
             sim = cosine_similarity(embedding, cand.embedding)
             
-            # Track candidate with same plate
+            # Track baseline candidate with same plate (prioritize higher visit_count so a later spoof cannot hijack canonical plate)
             if clean_plate and cand.canonical_plate == clean_plate:
-                if plate_match_candidate is None or sim > plate_match_sim:
+                priority = cand.visit_count
+                if (
+                    plate_match_candidate is None
+                    or priority > plate_match_priority
+                    or (priority == plate_match_priority and sim > plate_match_sim)
+                ):
                     plate_match_candidate = cand
                     plate_match_sim = sim
+                    plate_match_priority = priority
 
-            # Track highest visual match overall
-            if sim > best_similarity:
+            # Track highest visual match overall; among candidates meeting IDENTITY_HIGH_THRESHOLD,
+            # prefer established identities (higher visit_count) over 1-visit anomalous records.
+            cand_strong = sim >= IDENTITY_HIGH_THRESHOLD
+            best_strong = best_candidate is not None and best_similarity >= IDENTITY_HIGH_THRESHOLD
+            if best_candidate is None:
+                is_better_visual = True
+            elif cand_strong and not best_strong:
+                is_better_visual = True
+            elif cand_strong and best_strong:
+                is_better_visual = (
+                    cand.visit_count > best_candidate.visit_count
+                    or (cand.visit_count == best_candidate.visit_count and sim > best_similarity)
+                )
+            else:
+                is_better_visual = (not best_strong and sim > best_similarity)
+            if is_better_visual:
                 best_similarity = sim
                 best_candidate = cand
 
@@ -152,20 +173,29 @@ class VehicleIdentityService:
                         prev_crop_path = o.vehicle_crop_path
                         break
 
+            # Smooth EMA centroid update (prevents single noisy frame from drifting/poisoning baseline identity)
+            if active_candidate.embedding and len(active_candidate.embedding) == len(embedding):
+                alpha = 0.20
+                blended = (1.0 - alpha) * np.asarray(active_candidate.embedding, dtype=np.float32) + alpha * np.asarray(embedding, dtype=np.float32)
+                norm = float(np.linalg.norm(blended))
+                updated_embedding = (blended / norm).tolist() if norm > 1e-7 else embedding
+            else:
+                updated_embedding = embedding
+
             # Update identity record
             update_vehicle_identity(
                 vehicle_id=assigned_vehicle_id,
                 last_seen=now_iso,
                 visit_count=new_visit_count,
                 canonical_plate=clean_plate or active_candidate.canonical_plate,
-                embedding=embedding
+                embedding=updated_embedding
             )
             # Update local cache
             active_candidate.last_seen = now_iso
             active_candidate.visit_count = new_visit_count
             if clean_plate:
                 active_candidate.canonical_plate = clean_plate
-            active_candidate.embedding = embedding
+            active_candidate.embedding = updated_embedding
 
         else:
             # Create NEW vehicle identity (for NEW_VEHICLE, POSSIBLE_IDENTITY_MISMATCH, POSSIBLE_PLATE_SWAP)
@@ -194,7 +224,7 @@ class VehicleIdentityService:
             insert_vehicle_identity(new_identity, is_demo=is_demo)
             self._identities.append(new_identity)
 
-        # 6. Temporal Deduplication check (cooldown suppression for duplicate identity alerts)
+        # 6. Temporal Deduplication check (cooldown suppression for duplicate observations of same vehicle & plate)
         now_epoch = time.time()
         dedup_key = (assigned_vehicle_id, clean_plate)
         last_epoch = self._last_event_timestamps.get(dedup_key, 0.0)
